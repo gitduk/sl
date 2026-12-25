@@ -114,18 +114,19 @@ mod tests {
 
     #[test]
     fn starts_with_the_cursor_at_the_end() {
-        let input = TextInput::new("wk:8000");
-        assert_eq!(input.split(), ("wk:8000", ""));
+        let input = TextInput::new("alpha:8000");
+        assert_eq!(input.split(), ("alpha:8000", ""));
     }
 
     #[test]
     fn inserts_where_the_cursor_sits() {
-        let mut input = TextInput::new("wk8000");
+        let mut input = TextInput::new("alpha8000");
         input.home();
-        input.right();
-        input.right();
+        for _ in 0..5 {
+            input.right();
+        }
         input.insert(':');
-        assert_eq!(input.value(), "wk:8000");
+        assert_eq!(input.value(), "alpha:8000");
     }
 
     #[test]
@@ -158,27 +159,27 @@ mod tests {
 
     #[test]
     fn delete_word_back_stops_at_the_previous_port() {
-        let mut input = TextInput::new("wk:8000,9200");
+        let mut input = TextInput::new("alpha:8000,9200");
         input.delete_word_back();
-        assert_eq!(input.value(), "wk:8000,");
+        assert_eq!(input.value(), "alpha:8000,");
         input.delete_word_back();
         assert_eq!(input.value(), "");
     }
 
     #[test]
     fn delete_word_back_crosses_separators() {
-        let mut input = TextInput::new("wk:8000, 9200");
+        let mut input = TextInput::new("alpha:8000, 9200");
         input.delete_word_back();
-        assert_eq!(input.value(), "wk:8000, ");
+        assert_eq!(input.value(), "alpha:8000, ");
     }
 
     #[test]
     fn insert_str_lands_at_the_cursor() {
-        let mut input = TextInput::new("w8000");
+        let mut input = TextInput::new("a8000");
         input.home();
         input.right();
-        input.insert_str("k:");
-        assert_eq!(input.value(), "wk:8000");
-        assert_eq!(input.split(), ("wk:", "8000"));
+        input.insert_str("lpha:");
+        assert_eq!(input.value(), "alpha:8000");
+        assert_eq!(input.split(), ("alpha:", "8000"));
     }
 }

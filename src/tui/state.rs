@@ -175,15 +175,25 @@ impl App {
             || spec.target.to_string().contains(needle)
     }
 
+    /// Rows in table order: host, then listen port, both ascending.
     pub fn visible(&self) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
-        self.config
+        let mut rows: Vec<usize> = self
+            .config
             .forward
             .iter()
             .enumerate()
             .filter(|(_, entry)| Self::matches_filter(entry, &needle))
             .map(|(idx, _)| idx)
-            .collect()
+            .collect();
+        rows.sort_by(|&a, &b| {
+            let (a, b) = (&self.config.forward[a].spec, &self.config.forward[b].spec);
+            a.host
+                .cmp(&b.host)
+                .then_with(|| a.entry.cmp(&b.entry))
+                .then_with(|| a.direction.cmp(&b.direction))
+        });
+        rows
     }
 
     pub fn selected_row(&self) -> Option<&Entry> {
@@ -328,7 +338,7 @@ impl App {
         true
     }
 
-    /// Every configured row's spec, in display order.
+    /// Every configured row's spec, hidden ones included.
     fn all_specs(&self) -> Vec<ForwardSpec> {
         self.config
             .forward
@@ -523,28 +533,31 @@ mod tests {
 
     #[test]
     fn first_paint_shows_what_the_engine_is_about_to_do() {
-        let mut app = app_with(&[("wk:8000", true), ("ds:9000", false)]);
+        let mut app = app_with(&[("alpha:8000", true), ("beta:9000", false)]);
         app.prime_statuses();
-        assert!(matches!(app.status_of(&spec("wk:8000")), Status::Starting));
-        assert!(matches!(app.status_of(&spec("ds:9000")), Status::Stopped));
+        assert!(matches!(
+            app.status_of(&spec("alpha:8000")),
+            Status::Starting
+        ));
+        assert!(matches!(app.status_of(&spec("beta:9000")), Status::Stopped));
 
         app.statuses.insert(
-            spec("wk:8000"),
+            spec("alpha:8000"),
             Status::Up {
                 since: SystemTime::now(),
             },
         );
         app.prime_statuses();
         assert!(
-            app.status_of(&spec("wk:8000")).is_up(),
+            app.status_of(&spec("alpha:8000")).is_up(),
             "priming must not overwrite a known status"
         );
     }
 
     #[test]
     fn first_paint_reads_a_running_tunnel_from_its_record() {
-        let mut app = app_with(&[("wk:8000", true)]);
-        let live = spec("wk:8000");
+        let mut app = app_with(&[("alpha:8000", true)]);
+        let live = spec("alpha:8000");
         let mut stand_in = std::process::Command::new("yes")
             .arg("--")
             .arg(live.forward_arg())
@@ -584,24 +597,51 @@ mod tests {
 
     #[test]
     fn filter_keeps_matching_rows_selectable() {
-        let mut app = app_with(&[("wk:8000", true), ("ds:9000", true)]);
+        let mut app = app_with(&[("alpha:8000", true), ("beta:9000", true)]);
         assert_eq!(app.visible().len(), 2);
         app.filter = "90".into();
         assert_eq!(app.visible(), vec![1]);
         app.select(5);
         assert_eq!(app.selected, 0);
-        assert_eq!(app.selected_row().unwrap().spec, spec("ds:9000"));
+        assert_eq!(app.selected_row().unwrap().spec, spec("beta:9000"));
+    }
+
+    #[test]
+    fn rows_sort_by_host_then_listen_port() {
+        let app = app_with(&[
+            ("alpha:10000", true),
+            ("beta:9000", true),
+            ("alpha:8000", true),
+            ("beta:1000", true),
+        ]);
+        let rows: Vec<ForwardSpec> = app
+            .visible()
+            .iter()
+            .map(|&idx| app.config.forward[idx].spec.clone())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                spec("alpha:8000"),
+                spec("alpha:10000"),
+                spec("beta:1000"),
+                spec("beta:9000")
+            ]
+        );
     }
 
     #[test]
     fn status_falls_back_to_stopped() {
-        let app = app_with(&[("wk:8000", true)]);
-        assert!(matches!(app.status_of(&spec("wk:8000")), Status::Stopped));
+        let app = app_with(&[("alpha:8000", true)]);
+        assert!(matches!(
+            app.status_of(&spec("alpha:8000")),
+            Status::Stopped
+        ));
     }
 
     #[test]
     fn restart_all_enables_every_row() {
-        let mut app = app_with(&[("wk:8000", false), ("ds:9000", false)]);
+        let mut app = app_with(&[("alpha:8000", false), ("beta:9000", false)]);
         app.restart_all();
         assert!(app.config.forward.iter().all(|entry| entry.enabled));
         assert!(app.message.is_some(), "the restart is reported");
@@ -618,7 +658,7 @@ mod tests {
     fn editor_rejects_bad_pattern_without_touching_config() {
         let mut app = app_with(&[]);
         app.mode = Mode::Editor(Editor {
-            input: TextInput::new("wk:x"),
+            input: TextInput::new("alpha:x"),
             direction: Direction::Local,
             original: None,
             error: None,
@@ -635,7 +675,7 @@ mod tests {
     fn editor_expands_a_comma_list_into_one_row_per_port() {
         let mut app = app_with(&[]);
         app.mode = Mode::Editor(Editor {
-            input: TextInput::new("wk:8005,9200,16379,19530,4000,3021,8006,10001"),
+            input: TextInput::new("alpha:8005,9200,16379,19530,4000,3021,8006,10001"),
             direction: Direction::Local,
             original: None,
             error: None,
@@ -657,10 +697,10 @@ mod tests {
 
     #[test]
     fn editing_one_row_refuses_a_comma_list() {
-        let mut app = app_with(&[("wk:8000", true)]);
+        let mut app = app_with(&[("alpha:8000", true)]);
         let original = app.config.forward[0].spec.clone();
         app.mode = Mode::Editor(Editor {
-            input: TextInput::new("wk:8000,8001"),
+            input: TextInput::new("alpha:8000,8001"),
             direction: Direction::Local,
             original: Some(original),
             error: None,
@@ -678,9 +718,9 @@ mod tests {
 
     #[test]
     fn editor_refuses_a_port_conflict_and_stays_open() {
-        let mut app = app_with(&[("wk:8000", true)]);
+        let mut app = app_with(&[("alpha:8000", true)]);
         app.mode = Mode::Editor(Editor {
-            input: TextInput::new("ds:8000"),
+            input: TextInput::new("beta:8000"),
             direction: Direction::Local,
             original: None,
             error: None,

@@ -3,6 +3,7 @@ name = "sl"
 version = "0.1.0"
 edition = "2024"
 description = "SSH port forwarding with a panel"
+publish = false
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

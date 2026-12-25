@@ -656,7 +656,7 @@ mod tests {
             "echo 'bind [127.0.0.1]:8000: Address already in use' >&2\nexit 255",
         );
         let cfg = engine("fail", &dir, program, 1);
-        let spec = spec("wk:8000");
+        let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -689,7 +689,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sl-sess-up-{}", std::process::id()));
         let program = fake_ssh(&dir, "sleep 30");
         let cfg = engine("up", &dir, program, 1);
-        let spec = spec("8001:wk:8000");
+        let spec = spec("8001:alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -712,7 +712,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sl-sess-restart-{}", std::process::id()));
         let program = fake_ssh(&dir, "sleep 30");
         let cfg = engine("restart", &dir, program, 1);
-        let spec = spec("wk:8000");
+        let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -738,7 +738,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sl-sess-idle-{}", std::process::id()));
         let program = fake_ssh(&dir, "sleep 30");
         let cfg = engine("idle", &dir, program, 1);
-        let spec = spec("wk:8000");
+        let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), false)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -753,7 +753,7 @@ mod tests {
     fn adopts_a_running_forward_instead_of_spawning_a_second_ssh() {
         let dir = std::env::temp_dir().join(format!("sl-sess-adopt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let spec = spec("8002:wk:8000");
+        let spec = spec("8002:alpha:8000");
         let started_at = 1_700_000_000;
 
         // A stand-in for the ssh a previous panel left running.
@@ -819,7 +819,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let program = fake_ssh(&dir, "exec sleep 30");
         let cfg = engine("release", &dir, program, 1);
-        let spec = spec("8003:wk:8000");
+        let spec = spec("8003:alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -848,10 +848,10 @@ mod tests {
     fn ssh_args_carry_the_forward_and_batch_mode() {
         let cfg =
             EngineConfig::new(Options::default(), RuntimeDir::at("/tmp/unused")).batch_mode(true);
-        let args = ssh_args(&spec("8001:wk:8000"), &cfg);
+        let args = ssh_args(&spec("8001:alpha:8000"), &cfg);
         assert!(args.contains(&"-L".to_string()));
         assert!(args.contains(&"127.0.0.1:8001:localhost:8000".to_string()));
-        assert!(args.contains(&"wk".to_string()));
+        assert!(args.contains(&"alpha".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
     }
 }

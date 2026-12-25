@@ -155,8 +155,8 @@ mod tests {
                 ..Options::default()
             },
             forward: vec![
-                entry(spec("wk:8000", Direction::Local), true),
-                entry(spec("5056:wk:8080", Direction::Remote), false),
+                entry(spec("alpha:8000", Direction::Local), true),
+                entry(spec("5056:alpha:8080", Direction::Remote), false),
             ],
         };
         let text = toml::to_string_pretty(&config).unwrap();
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn enabled_defaults_to_true() {
         let config: Config = toml::from_str(
-            "[[forward]]\nhost = 'wk'\ndirection = 'local'\nentry = 8000\ntarget = 8000\n",
+            "[[forward]]\nhost = 'alpha'\ndirection = 'local'\nentry = 8000\ntarget = 8000\n",
         )
         .unwrap();
         assert!(config.forward[0].enabled);
@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn unknown_direction_is_an_error() {
         let parsed = toml::from_str::<Config>(
-            "[[forward]]\nhost = 'wk'\ndirection = 'sideways'\nentry = 8000\ntarget = 8000\n",
+            "[[forward]]\nhost = 'alpha'\ndirection = 'sideways'\nentry = 8000\ntarget = 8000\n",
         );
         assert!(parsed.is_err());
     }
@@ -192,8 +192,8 @@ mod tests {
         let config = Config {
             options: Options::default(),
             forward: vec![
-                entry(spec("wk:8000", Direction::Local), true),
-                entry(spec("wk:8000", Direction::Local), true),
+                entry(spec("alpha:8000", Direction::Local), true),
+                entry(spec("alpha:8000", Direction::Local), true),
             ],
         };
         let err = config.validate().unwrap_err().to_string();
@@ -205,8 +205,8 @@ mod tests {
         let config = Config {
             options: Options::default(),
             forward: vec![
-                entry(spec("wk:8000", Direction::Local), true),
-                entry(spec("ds:8000", Direction::Local), true),
+                entry(spec("alpha:8000", Direction::Local), true),
+                entry(spec("beta:8000", Direction::Local), true),
             ],
         };
         let err = config.validate().unwrap_err().to_string();
@@ -218,8 +218,8 @@ mod tests {
         let config = Config {
             options: Options::default(),
             forward: vec![
-                entry(spec("5056:wk:8080", Direction::Remote), true),
-                entry(spec("5056:ds:8080", Direction::Remote), true),
+                entry(spec("5056:alpha:8080", Direction::Remote), true),
+                entry(spec("5056:beta:8080", Direction::Remote), true),
             ],
         };
         config.validate().unwrap();
@@ -238,7 +238,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sl-cfg-save-{}", std::process::id()));
         let path = dir.join("config.toml");
         let mut config = Config::default();
-        config.upsert(spec("wk:8000", Direction::Local), true);
+        config.upsert(spec("alpha:8000", Direction::Local), true);
         config.save(&path).unwrap();
         let back = Config::load(&path).unwrap();
         assert_eq!(back.forward.len(), 1);

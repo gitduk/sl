@@ -167,22 +167,22 @@ mod tests {
         let mut app = panel(&[]);
         let text = screen(&mut app, 90, 24);
         assert!(text.contains("No forwards yet"), "{text}");
-        assert!(text.contains("wk:8000"), "{text}");
+        assert!(text.contains("host:8000"), "{text}");
     }
 
     #[test]
     fn table_shows_rows_status_and_key_hints() {
-        let mut app = panel(&["wk:8000", "8001:ds:8080"]);
+        let mut app = panel(&["alpha:8000", "8001:beta:8080"]);
         app.statuses.insert(
-            spec("wk:8000"),
+            spec("alpha:8000"),
             Status::Up {
                 since: std::time::SystemTime::now(),
             },
         );
         let text = screen(&mut app, 100, 30);
-        assert!(text.contains("wk"), "{text}");
+        assert!(text.contains("alpha"), "{text}");
         assert!(text.contains(":8000"), "{text}");
-        assert!(text.contains("ds:8080"), "{text}");
+        assert!(text.contains("beta:8080"), "{text}");
         assert!(text.contains("up"), "{text}");
         assert!(text.contains("stopped"), "{text}");
         assert!(text.contains("restart"), "{text}");
@@ -192,14 +192,14 @@ mod tests {
     fn editor_overlay_shows_the_pattern_and_errors() {
         let mut app = panel(&[]);
         app.mode = Mode::Editor(Editor {
-            input: super::input::TextInput::new("wk:8x"),
+            input: super::input::TextInput::new("alpha:8x"),
             direction: Direction::Remote,
             original: None,
             error: Some("invalid port '8x'".into()),
         });
         let text = screen(&mut app, 100, 30);
         assert!(text.contains("new forward"), "{text}");
-        assert!(text.contains("wk:8x"), "{text}");
+        assert!(text.contains("alpha:8x"), "{text}");
         assert!(text.contains("remote"), "{text}");
         assert!(text.contains("invalid port '8x'"), "{text}");
     }
@@ -223,14 +223,14 @@ mod tests {
             keys::handle(&mut app, event);
         }
         keys::handle(&mut app, key(KeyCode::Home));
-        for event in text("wk:") {
+        for event in text("alpha:") {
             keys::handle(&mut app, event);
         }
         keys::handle(&mut app, key(KeyCode::End));
         keys::handle(&mut app, key(KeyCode::Left));
         keys::handle(&mut app, key(KeyCode::Delete));
         match &app.mode {
-            Mode::Editor(editor) => assert_eq!(editor.input.value(), "wk:800"),
+            Mode::Editor(editor) => assert_eq!(editor.input.value(), "alpha:800"),
             _ => panic!("editor must stay open"),
         }
     }
@@ -239,9 +239,9 @@ mod tests {
     fn pasting_a_list_reaches_the_editor_in_one_piece() {
         let mut app = panel(&[]);
         app.new_editor();
-        keys::handle_paste(&mut app, "wk:8005,9200,16379\n");
+        keys::handle_paste(&mut app, "alpha:8005,9200,16379\n");
         match &app.mode {
-            Mode::Editor(editor) => assert_eq!(editor.input.value(), "wk:8005,9200,16379"),
+            Mode::Editor(editor) => assert_eq!(editor.input.value(), "alpha:8005,9200,16379"),
             _ => panic!("editor must stay open"),
         }
         app.save_editor();
@@ -250,9 +250,9 @@ mod tests {
 
     #[test]
     fn q_quits_without_asking_even_with_forwards_running() {
-        let mut app = panel(&["wk:8000"]);
+        let mut app = panel(&["alpha:8000"]);
         app.statuses.insert(
-            spec("wk:8000"),
+            spec("alpha:8000"),
             Status::Up {
                 since: std::time::SystemTime::now(),
             },
@@ -264,16 +264,16 @@ mod tests {
 
     #[test]
     fn pasting_into_the_filter_filters() {
-        let mut app = panel(&["wk:8000", "ds:9000"]);
+        let mut app = panel(&["alpha:8000", "beta:9000"]);
         app.filtering = true;
-        keys::handle_paste(&mut app, " ds ");
-        assert_eq!(app.filter, "ds");
+        keys::handle_paste(&mut app, " beta ");
+        assert_eq!(app.filter, "beta");
         assert_eq!(app.visible().len(), 1);
     }
 
     #[test]
     fn capital_r_restarts_every_row() {
-        let mut app = panel(&["wk:8000", "ds:9000"]);
+        let mut app = panel(&["alpha:8000", "beta:9000"]);
         app.config.forward[1].enabled = false;
         keys::handle(&mut app, key(KeyCode::Char('R')));
         assert!(app.config.forward.iter().all(|entry| entry.enabled));
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn ctrl_letter_does_not_reach_a_single_letter_action() {
-        let mut app = panel(&["wk:8000"]);
+        let mut app = panel(&["alpha:8000"]);
         keys::handle(
             &mut app,
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn help_overlay_lists_the_keys() {
-        let mut app = panel(&["wk:8000"]);
+        let mut app = panel(&["alpha:8000"]);
         app.mode = Mode::Help;
         let text = screen(&mut app, 100, 34);
         assert!(text.contains("restart the selected forward"), "{text}");

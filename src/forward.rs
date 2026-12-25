@@ -320,9 +320,9 @@ mod tests {
 
     #[test]
     fn parses_host_with_ports() {
-        let rows = local(&["wk:8000"]);
+        let rows = local(&["alpha:8000"]);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].host.as_str(), "wk");
+        assert_eq!(rows[0].host.as_str(), "alpha");
         assert_eq!(rows[0].entry.get(), 8000);
         assert_eq!(rows[0].target.get(), 8000);
         assert_eq!(rows[0].direction, Direction::Local);
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn parses_comma_separated_ports() {
-        let rows = local(&["wk:4000,4001,4002"]);
+        let rows = local(&["alpha:4000,4001,4002"]);
         let entries: Vec<u16> = rows.iter().map(|r| r.entry.get()).collect();
         assert_eq!(entries, vec![4000, 4001, 4002]);
         assert!(rows.iter().all(|r| r.entry == r.target));
@@ -338,15 +338,15 @@ mod tests {
 
     #[test]
     fn parses_entry_host_target() {
-        let rows = local(&["8001:wk:8000"]);
+        let rows = local(&["8001:alpha:8000"]);
         assert_eq!(rows[0].entry.get(), 8001);
         assert_eq!(rows[0].target.get(), 8000);
-        assert_eq!(rows[0].pattern(), "8001:wk:8000");
+        assert_eq!(rows[0].pattern(), "8001:alpha:8000");
     }
 
     #[test]
     fn direction_comes_from_the_caller() {
-        let owned = vec!["5056:wk:8080".to_string()];
+        let owned = vec!["5056:alpha:8080".to_string()];
         let rows = ForwardSpec::parse_all(&owned, Direction::Remote).unwrap();
         assert_eq!(rows[0].direction, Direction::Remote);
         assert_eq!(rows[0].forward_flag(), "-R 5056:localhost:8080");
@@ -354,25 +354,25 @@ mod tests {
 
     #[test]
     fn local_flag_binds_loopback() {
-        let rows = local(&["8001:wk:8000"]);
+        let rows = local(&["8001:alpha:8000"]);
         assert_eq!(rows[0].forward_flag(), "-L 127.0.0.1:8001:localhost:8000");
     }
 
     #[test]
     fn rejects_bad_input() {
-        assert!(matches!(err(&["wk:0"]), SpecError::ZeroPort));
-        assert!(matches!(err(&["wk:x"]), SpecError::BadPort(_)));
-        assert!(matches!(err(&["wk:"]), SpecError::BadPort(_)));
+        assert!(matches!(err(&["alpha:0"]), SpecError::ZeroPort));
+        assert!(matches!(err(&["alpha:x"]), SpecError::BadPort(_)));
+        assert!(matches!(err(&["alpha:"]), SpecError::BadPort(_)));
         assert!(matches!(err(&["a:b:c:8000"]), SpecError::BadPattern(_)));
         assert!(matches!(err(&[":8000"]), SpecError::EmptyHost));
         assert!(matches!(err(&["a b:8000"]), SpecError::BadHost(_)));
-        assert!(matches!(err(&["wk:70000"]), SpecError::BadPort(_)));
+        assert!(matches!(err(&["alpha:70000"]), SpecError::BadPort(_)));
         assert!(matches!(err(&[]), SpecError::NoPattern));
     }
 
     #[test]
     fn rejects_duplicate_ports_in_one_argument() {
-        assert!(matches!(err(&["wk:8000,8000"]), SpecError::Duplicate(_)));
+        assert!(matches!(err(&["alpha:8000,8000"]), SpecError::Duplicate(_)));
     }
 
     #[test]
@@ -389,7 +389,7 @@ mod tests {
             assert_eq!(stem, spec.record_stem());
         }
         assert_ne!(a_b.record_stem(), a_dash_b.record_stem());
-        let same_ports_other_host = local(&["ds:8000"]).remove(0);
+        let same_ports_other_host = local(&["beta:8000"]).remove(0);
         assert_ne!(a_b.record_stem(), same_ports_other_host.record_stem());
     }
 
@@ -400,7 +400,7 @@ mod tests {
         );
         assert!(bad_host.is_err());
         let zero_port = toml::from_str::<ForwardSpec>(
-            "host = 'wk'\nentry = 0\ntarget = 2\ndirection = 'local'",
+            "host = 'alpha'\nentry = 0\ntarget = 2\ndirection = 'local'",
         );
         assert!(zero_port.is_err());
     }

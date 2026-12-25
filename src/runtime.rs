@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn records_round_trip_and_disappear() {
         let dir = RuntimeDir::at(temp_dir("round"));
-        let spec = spec("wk:8000");
+        let spec = spec("alpha:8000");
         let record = SessionRecord {
             spec: spec.clone(),
             ssh_pid: 4242,
@@ -277,7 +277,7 @@ mod tests {
     fn prune_dead_forgets_dead_records_only() {
         let dir = RuntimeDir::at(temp_dir("prune"));
         dir.ensure().unwrap();
-        let live = spec("wk:8000");
+        let live = spec("alpha:8000");
 
         let mut child = std::process::Command::new("yes")
             .arg("--")
@@ -294,7 +294,7 @@ mod tests {
         .unwrap();
         assert!(wait_for_cmdline(child.id(), &live.forward_arg()));
 
-        let dead = spec("8001:wk:8000");
+        let dead = spec("8001:alpha:8000");
         dir.write_record(&SessionRecord {
             spec: dead.clone(),
             ssh_pid: 999_999,
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn oversized_log_is_cut_to_its_tail() {
         let dir = RuntimeDir::at(temp_dir("rotate"));
-        let spec = spec("wk:8000");
+        let spec = spec("alpha:8000");
         dir.ensure().unwrap();
         let mut body = String::new();
         for i in 0..60_000 {

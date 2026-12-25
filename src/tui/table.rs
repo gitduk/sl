@@ -33,7 +33,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::default().fg(t::WARNING).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" to add one, e.g. ", Style::default().fg(t::MUTED)),
-                Span::styled("wk:8000", Style::default().fg(t::PRIMARY)),
+                Span::styled("host:8000", Style::default().fg(t::PRIMARY)),
             ]),
         ])
         .block(Block::default().padding(Padding::new(1, 1, 1, 0)));
