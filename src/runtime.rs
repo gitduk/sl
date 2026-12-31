@@ -141,44 +141,93 @@ impl RuntimeDir {
         f()
     }
 
-    /// Atomically writes a session record file.
+    /// Atomically writes a session record file, removing any legacy-stem
+    /// duplicates for the same row under the same lock.
     ///
     /// # Errors
     /// Returns an error if the directory cannot be ensured, serialization fails,
-    /// or writing/renaming the file fails.
+    /// scanning legacy records fails, or writing/renaming the file fails.
     pub fn write_record(&self, record: &SessionRecord) -> Result<()> {
         self.ensure()?;
         let body = serde_json::to_vec(record)
             .map_err(|e| Error::Runtime(format!("cannot serialize record: {e}")))?;
-        self.with_lock(|| write_atomic(&self.record_path(&record.spec), &body, 0o600))
+        let target = self.record_path(&record.spec);
+        self.with_lock(|| {
+            write_atomic(&target, &body, 0o600)?;
+            for (path, _) in self.matching_records(&record.spec)? {
+                if path != target {
+                    remove_if_exists(&path)?;
+                }
+            }
+            Ok(())
+        })
     }
 
-    /// Removes the session record for `spec`, ignoring `NotFound`.
+    /// Removes the session record for `spec` (including legacy-stem files),
+    /// ignoring `NotFound`.
     ///
     /// # Errors
-    /// Returns an I/O error if removing an existing file fails.
+    /// Returns an I/O error if locking, scanning, or removing a matching file fails.
     pub fn remove_record(&self, spec: &ForwardSpec) -> Result<()> {
-        remove_if_exists(&self.record_path(spec))
-    }
-
-    /// Removes the session record for `spec` only when it still belongs to
-    /// `pid`, serialized against concurrent panel writes so a departing
-    /// supervisor never deletes a newer panel's record.
-    ///
-    /// # Errors
-    /// Returns an I/O error if locking or removing the matching file fails.
-    pub fn remove_record_if_pid(&self, spec: &ForwardSpec, pid: u32) -> Result<()> {
         if !self.root.exists() {
             return Ok(());
         }
         self.with_lock(|| {
-            if let Some(record) = self.record_for(spec)
-                && record.ssh_pid == pid
-            {
-                return self.remove_record(spec);
+            remove_if_exists(&self.record_path(spec))?;
+            for (path, _) in self.matching_records(spec)? {
+                remove_if_exists(&path)?;
             }
             Ok(())
         })
+    }
+
+    /// Removes session records for `spec` (including legacy-stem files) only
+    /// when they still belong to `pid`, serialized against concurrent panel
+    /// writes so a departing supervisor never deletes a newer panel's record.
+    ///
+    /// # Errors
+    /// Returns an I/O error if locking, scanning, or removing a matching file fails.
+    pub fn remove_record_if_pid(&self, spec: &ForwardSpec, pid: u32) -> Result<()> {
+        self.remove_matching_if_pid(spec, pid).map(|_| ())
+    }
+
+    fn remove_matching_if_pid(&self, spec: &ForwardSpec, pid: u32) -> Result<usize> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        self.with_lock(|| {
+            let mut removed = 0;
+            for (path, record) in self.matching_records(spec)? {
+                if record.ssh_pid == pid {
+                    remove_if_exists(&path)?;
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Finds every valid record file whose `spec` matches, including records
+    /// written under legacy filename hashes before FNV-1a.
+    fn matching_records(&self, spec: &ForwardSpec) -> Result<Vec<(PathBuf, SessionRecord)>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut matches = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(record) = read_record(&path)
+                && record.spec == *spec
+            {
+                matches.push((path, record));
+            }
+        }
+        Ok(matches)
     }
 
     /// Removes the stderr log file for `spec`, ignoring `NotFound`.
@@ -205,10 +254,7 @@ impl RuntimeDir {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            match fs::read(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<SessionRecord>(&raw).ok())
-            {
+            match read_record(&path) {
                 Some(record) => records.push(record),
                 None => {
                     let _ = fs::remove_file(&path);
@@ -220,8 +266,16 @@ impl RuntimeDir {
 
     #[must_use]
     pub fn record_for(&self, spec: &ForwardSpec) -> Option<SessionRecord> {
-        let raw = fs::read(self.record_path(spec)).ok()?;
-        serde_json::from_slice(&raw).ok()
+        if let Some(record) = read_record(&self.record_path(spec))
+            && record.spec == *spec
+        {
+            return Some(record);
+        }
+        self.matching_records(spec)
+            .ok()?
+            .into_iter()
+            .map(|(_, record)| record)
+            .max_by_key(|record| (process_alive(record.ssh_pid), record.started_at))
     }
 
     /// Append target for one session's stderr, rotating an oversized log first.
@@ -278,16 +332,19 @@ impl RuntimeDir {
     pub fn prune_dead(&self) -> usize {
         let mut pruned = 0;
         for record in self.records().unwrap_or_default() {
-            if !process_alive(record.ssh_pid)
-                && self
-                    .remove_record_if_pid(&record.spec, record.ssh_pid)
-                    .is_ok()
-            {
-                pruned += 1;
+            if !process_alive(record.ssh_pid) {
+                pruned += self
+                    .remove_matching_if_pid(&record.spec, record.ssh_pid)
+                    .unwrap_or(0);
             }
         }
         pruned
     }
+}
+
+fn read_record(path: &Path) -> Option<SessionRecord> {
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 /// Strips ANSI CSI/OSC escape sequences and control characters from untrusted
@@ -664,5 +721,66 @@ mod tests {
         dir.remove_log(&spec).unwrap();
         assert!(!dir.log_path(&spec).exists());
         dir.remove_log(&spec).unwrap();
+    }
+
+    #[test]
+    fn legacy_stem_records_are_found_replaced_pruned_and_removed() {
+        let temp = TempDir::new("rt-legacy");
+        let dir = RuntimeDir::at(temp.path());
+        dir.ensure().unwrap();
+        let spec = spec("alpha:8000");
+        let legacy_path = dir.root().join("L-alpha-8000-8000-deadbeef.json");
+        let record = SessionRecord {
+            spec: spec.clone(),
+            ssh_pid: 999_999,
+            started_at: 10,
+        };
+        fs::write(&legacy_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        assert_eq!(dir.record_for(&spec).unwrap().ssh_pid, 999_999);
+
+        dir.remove_record_if_pid(&spec, 123_456).unwrap();
+        assert!(legacy_path.exists(), "wrong pid must keep legacy record");
+        assert_eq!(dir.prune_dead(), 1);
+        assert!(!legacy_path.exists(), "prune_dead must remove legacy file");
+
+        fs::write(&legacy_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let newer = SessionRecord {
+            spec: spec.clone(),
+            ssh_pid: 4242,
+            started_at: 20,
+        };
+        dir.write_record(&newer).unwrap();
+        assert!(!legacy_path.exists(), "write_record must clear legacy file");
+        assert_eq!(dir.record_for(&spec).unwrap().ssh_pid, 4242);
+
+        fs::write(&legacy_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        dir.remove_record(&spec).unwrap();
+        assert!(!legacy_path.exists(), "remove_record must clear legacy");
+        assert!(!dir.record_path(&spec).exists());
+    }
+
+    #[test]
+    fn record_for_prefers_live_legacy_record_over_dead_one() {
+        let temp = TempDir::new("rt-legacy-live");
+        let dir = RuntimeDir::at(temp.path());
+        dir.ensure().unwrap();
+        let spec = spec("alpha:8000");
+        let dead_path = dir.root().join("L-alpha-8000-8000-00000001.json");
+        let live_path = dir.root().join("L-alpha-8000-8000-00000002.json");
+        let dead = SessionRecord {
+            spec: spec.clone(),
+            ssh_pid: 999_999,
+            started_at: 999,
+        };
+        let live = SessionRecord {
+            spec: spec.clone(),
+            ssh_pid: std::process::id(),
+            started_at: 10,
+        };
+        fs::write(&dead_path, serde_json::to_vec(&dead).unwrap()).unwrap();
+        fs::write(&live_path, serde_json::to_vec(&live).unwrap()).unwrap();
+
+        assert_eq!(dir.record_for(&spec).unwrap().ssh_pid, std::process::id());
     }
 }

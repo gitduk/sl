@@ -1299,4 +1299,89 @@ mod tests {
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert_eq!(&args[args.len() - 2..], &["--", "alpha"]);
     }
+
+    #[test]
+    fn adopts_and_removes_a_legacy_stem_record() {
+        let temp = crate::test_support::TempDir::new("sess-adopt-legacy");
+        let spec = spec("8005:alpha:8000");
+        let started_at = 1_700_000_123;
+        let mut stand_in = std::process::Command::new("yes")
+            .arg0("ssh")
+            .args([
+                "--",
+                "-N",
+                "-o",
+                "WarnWeakCrypto=no",
+                "-L",
+                &spec.forward_arg(),
+                spec.host.as_str(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawns yes");
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::runtime::process_carries_forward(stand_in.id(), &spec)
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::runtime::process_carries_forward(
+            stand_in.id(),
+            &spec
+        ));
+        let runtime = RuntimeDir::at(temp.path().join("rt-adopt-legacy"));
+        runtime.ensure().unwrap();
+        let legacy_path = runtime.root().join("L-alpha-8005-8000-eccef02d.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&SessionRecord {
+                spec: spec.clone(),
+                ssh_pid: stand_in.id(),
+                started_at,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = EngineConfig::new(
+            Options {
+                retry_secs: 1,
+                up_grace_ms: 50,
+                ..Options::default()
+            },
+            runtime,
+        )
+        .batch_mode(true);
+        cfg.ssh_program = fake_ssh(temp.path(), "exit 99");
+        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
+        let first = sessions
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("engine event");
+        assert!(matches!(first.status, Status::Up { .. }), "{first:?}");
+        assert_eq!(sessions.pid_of(&spec), stand_in.id());
+
+        sessions.set_running(&spec, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::runtime::process_alive(stand_in.id()) && Instant::now() < deadline {
+            thread::sleep(TICK);
+        }
+        assert!(!crate::runtime::process_alive(stand_in.id()));
+        next_status(
+            sessions.events(),
+            |s| matches!(s, Status::Stopped),
+            Duration::from_secs(5),
+        );
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while legacy_path.exists() && Instant::now() < cleanup_deadline {
+            thread::sleep(TICK);
+        }
+        assert!(
+            !legacy_path.exists(),
+            "stopping an adopted legacy forward must remove its legacy record"
+        );
+        let _ = stand_in.wait();
+        sessions.shutdown();
+    }
 }
