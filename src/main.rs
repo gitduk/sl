@@ -19,7 +19,7 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    let code = match dispatch(cli) {
+    let code = match dispatch(&cli) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("sl: {e}");
@@ -29,14 +29,23 @@ fn main() {
     std::process::exit(code);
 }
 
-fn dispatch(cli: Cli) -> Result<i32> {
+fn dispatch(cli: &Cli) -> Result<i32> {
     if cli.patterns.is_empty() {
-        return sl::tui::run(config::config_path());
+        return sl::tui::run(config::config_path()?);
     }
     headless(&cli.patterns, cli.remote)
 }
 
-/// Without a panel: the same engine, printed as mapping lines, until Ctrl-C.
+struct CleanupDir(std::path::PathBuf);
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Without a panel: the same engine, isolated from panel runtime state,
+/// printed as mapping lines until Ctrl-C.
 fn headless(patterns: &[String], remote: bool) -> Result<i32> {
     let direction = if remote {
         Direction::Remote
@@ -45,19 +54,52 @@ fn headless(patterns: &[String], remote: bool) -> Result<i32> {
     };
     let specs = ForwardSpec::parse_all(patterns, direction)?;
     let options = load_options();
-    let runtime = RuntimeDir::resolve()?;
-    let cfg = EngineConfig::new(options, runtime);
-    let sessions = Sessions::start(specs.iter().map(|s| (s.clone(), true)).collect(), cfg)?;
     report::install_signal_handlers();
-    Ok(report::run(&sessions, &specs))
+    let runtime = RuntimeDir::resolve_headless()?;
+    let _cleanup = CleanupDir(runtime.root().to_path_buf());
+    let cfg = EngineConfig::new(options, runtime).adopt_existing(false);
+    let sessions = Sessions::start(specs.iter().map(|s| (s.clone(), true)).collect(), cfg)?;
+    let code = report::run(&sessions, &specs);
+    drop(sessions);
+    Ok(code)
 }
 
 fn load_options() -> config::Options {
-    match Config::load(&config::config_path()) {
+    let path = match config::config_path() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("sl: ignoring config: {e}");
+            return config::Options::default();
+        }
+    };
+    match Config::load(&path) {
         Ok(config) => config.options,
         Err(e) => {
             eprintln!("sl: ignoring config: {e}");
             config::Options::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_panel_local_and_remote_modes() {
+        let panel = Cli::try_parse_from(["sl"]).unwrap();
+        assert!(panel.patterns.is_empty());
+        assert!(!panel.remote);
+
+        let local = Cli::try_parse_from(["sl", "wk:8000", "8001:wk:8000"]).unwrap();
+        assert_eq!(local.patterns, vec!["wk:8000", "8001:wk:8000"]);
+        assert!(!local.remote);
+
+        let remote = Cli::try_parse_from(["sl", "-r", "5056:wk:8080"]).unwrap();
+        assert_eq!(remote.patterns, vec!["5056:wk:8080"]);
+        assert!(remote.remote);
+
+        let dash = Cli::try_parse_from(["sl", "--", "-oProxyCommand=id:8000"]).unwrap();
+        assert!(ForwardSpec::parse_all(&dash.patterns, Direction::Local).is_err());
     }
 }

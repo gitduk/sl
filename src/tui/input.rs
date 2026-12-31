@@ -10,6 +10,7 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    #[must_use]
     pub fn new(value: &str) -> Self {
         TextInput {
             value: value.to_string(),
@@ -17,15 +18,18 @@ impl TextInput {
         }
     }
 
+    #[must_use]
     pub fn value(&self) -> &str {
         &self.value
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
     }
 
     /// The text either side of the cursor, for rendering the caret in place.
+    #[must_use]
     pub fn split(&self) -> (&str, &str) {
         self.value.split_at(self.cursor)
     }
@@ -100,6 +104,7 @@ impl TextInput {
 
 /// A single-line field never holds whitespace here, so a paste drops it —
 /// a copied list arrives with newlines the row syntax cannot use.
+#[must_use]
 pub fn sanitize_paste(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }

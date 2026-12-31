@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::forward::{Direction, ForwardSpec};
+use crate::runtime::write_atomic;
 
+/// Runtime tuning options. `retry_secs` is clamped to `1..=86_400` and
+/// `up_grace_ms` is clamped to `1..=60_000` by the session engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -48,7 +51,12 @@ pub struct Config {
 }
 
 impl Config {
-    /// Missing file is an empty config, not an error.
+    /// Loads and validates config from `path`. Missing file is an empty config,
+    /// not an error.
+    ///
+    /// # Errors
+    /// Returns an error if reading fails (other than `NotFound`), TOML parsing
+    /// fails, or rows conflict.
     pub fn load(path: &Path) -> Result<Config> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
@@ -61,20 +69,29 @@ impl Config {
         Ok(config)
     }
 
-    /// Writes through a sibling temp file so a crash never leaves half a config.
+    /// Writes through a unique sibling temp file so concurrent saves or crashes
+    /// never leave half a config.
+    ///
+    /// # Errors
+    /// Returns an error if validation, serialization, directory creation, or
+    /// atomic file replacement fails.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let body = toml::to_string_pretty(self)
             .map_err(|e| Error::Config(format!("cannot serialize config: {e}")))?;
-        let parent = path.parent().unwrap_or(Path::new("."));
+        let parent = config_parent(path);
         std::fs::create_dir_all(parent)?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)?;
+        let mode = std::fs::metadata(path).map_or(0o600, |meta| {
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777
+        });
+        write_atomic(path, body.as_bytes(), mode)?;
         Ok(())
     }
 
     /// Rejects rows that would fight over one listening port, naming both rows.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] naming the conflicting rows.
     pub fn validate(&self) -> Result<()> {
         for (i, a) in self.forward.iter().enumerate() {
             for b in &self.forward[i + 1..] {
@@ -101,6 +118,7 @@ impl Config {
         Ok(())
     }
 
+    #[must_use]
     pub fn position(&self, spec: &ForwardSpec) -> Option<usize> {
         self.forward.iter().position(|e| &e.spec == spec)
     }
@@ -123,14 +141,27 @@ impl Config {
     }
 }
 
-pub fn config_path() -> PathBuf {
+fn config_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Resolves `~/.config/sl/config.toml` (honoring `XDG_CONFIG_HOME`).
+///
+/// # Errors
+/// Returns [`Error::Config`] if neither `XDG_CONFIG_HOME` nor `HOME` is set.
+pub fn config_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("sl").join("config.toml");
+        return Ok(PathBuf::from(dir).join("sl").join("config.toml"));
     }
     let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".config").join("sl").join("config.toml")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::Config("neither XDG_CONFIG_HOME nor HOME is set".to_string()))?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("sl")
+        .join("config.toml"))
 }
 
 #[cfg(test)]
@@ -227,16 +258,16 @@ mod tests {
 
     #[test]
     fn missing_file_loads_empty() {
-        let dir = std::env::temp_dir().join(format!("sl-cfg-{}", std::process::id()));
-        let path = dir.join("config.toml");
+        let dir = crate::test_support::TempDir::new("cfg-missing");
+        let path = dir.path().join("config.toml");
         let config = Config::load(&path).unwrap();
         assert!(config.forward.is_empty());
     }
 
     #[test]
     fn save_then_load_keeps_rows() {
-        let dir = std::env::temp_dir().join(format!("sl-cfg-save-{}", std::process::id()));
-        let path = dir.join("config.toml");
+        let dir = crate::test_support::TempDir::new("cfg-save");
+        let path = dir.path().join("config.toml");
         let mut config = Config::default();
         config.upsert(spec("alpha:8000", Direction::Local), true);
         config.save(&path).unwrap();
@@ -244,7 +275,8 @@ mod tests {
         assert_eq!(back.forward.len(), 1);
         assert_eq!(back.forward[0].spec, config.forward[0].spec);
         assert!(back.forward[0].enabled);
-        assert!(!path.with_extension("toml.tmp").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files");
+        assert_eq!(config_parent(Path::new("config.toml")), Path::new("."));
     }
 }

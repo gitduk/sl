@@ -41,18 +41,14 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let header = Row::new(vec![
-        Cell::from(""),
-        Cell::from("Host"),
-        Cell::from("Listen"),
-        Cell::from("Target"),
-        Cell::from("State"),
-        Cell::from("Up"),
-        Cell::from("Retry"),
-    ])
+    let layout = column_layout(app, area.width);
+    let header_labels = ["", "Host", "Listen", "Target", "State", "Up", "Retry"];
+    let header = Row::new(
+        layout
+            .iter()
+            .map(|&(idx, _)| Cell::from(header_labels[idx])),
+    )
     .style(Style::default().fg(t::MUTED).add_modifier(Modifier::BOLD));
-
-    let widths = widths(app);
 
     let visible = app.visible();
     let mut rows = Vec::with_capacity(visible.len());
@@ -60,10 +56,19 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         let Some(entry) = app.config.forward.get(index) else {
             continue;
         };
-        rows.push(Row::new(cells(app, entry)));
+        let all_cells = cells(app, entry);
+        let kept: Vec<Cell<'static>> = layout
+            .iter()
+            .map(|&(idx, _)| all_cells[idx].clone())
+            .collect();
+        rows.push(Row::new(kept));
     }
 
-    let table = Table::new(rows, widths.map(Constraint::Length))
+    let constraints: Vec<Constraint> = layout
+        .iter()
+        .map(|&(_, width)| Constraint::Length(width))
+        .collect();
+    let table = Table::new(rows, constraints)
         .header(header)
         .column_spacing(2)
         .block(Block::bordered().title(title(app)))
@@ -74,25 +79,66 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
-/// Column widths: the longest value each column can show, its header included.
-/// Free-form columns follow the whole config, so filtering never moves them.
-fn widths(app: &App) -> [u16; 7] {
-    let mut host = "Host".len() as u16;
-    let mut listen = "Listen".len() as u16;
-    let mut target = "Target".len() as u16;
+/// Column widths and visible columns: fits the terminal width by shrinking
+/// flexible columns first, and drops low-priority columns only below 47 cols
+/// so `State` stays visible even on tiny terminals.
+fn column_layout(app: &App, area_width: u16) -> Vec<(usize, u16)> {
+    let mut host = span_width("Host");
+    let mut listen = span_width("Listen");
+    let mut target = span_width("Target");
     for entry in &app.config.forward {
-        host = host.max(entry.spec.host.as_str().chars().count() as u16);
-        listen = listen.max(entry.spec.listen_display().chars().count() as u16);
-        target = target.max(entry.spec.target_display().chars().count() as u16);
+        host = host.max(span_width(entry.spec.host.as_str()));
+        listen = listen.max(span_width(&entry.spec.listen_display()));
+        target = target.max(span_width(&entry.spec.target_display()));
     }
     let state = STATES
         .iter()
-        .map(|word| word.len() as u16)
+        .map(|word| span_width(word))
         .max()
         .unwrap_or(0)
-        .max("State".len() as u16);
+        .max(span_width("State"));
     // Up fits `17h47`; Retry fits `#17280 17h47`, a day of 5s retries.
-    [3, host, listen, target, state, 5, 12]
+    let mut cols: Vec<(usize, u16)> = vec![
+        (0, 3),
+        (1, host),
+        (2, listen),
+        (3, target),
+        (4, state),
+        (5, 5),
+        (6, 12),
+    ];
+
+    let needed = |cols: &[(usize, u16)]| -> u16 {
+        let gaps = u16::try_from(cols.len().saturating_sub(1))
+            .unwrap_or(0)
+            .saturating_mul(2);
+        let widths = cols.iter().map(|&(_, w)| w).fold(0u16, u16::saturating_add);
+        2u16.saturating_add(gaps).saturating_add(widths)
+    };
+
+    for (target_idx, floor) in [(1usize, 4u16), (3, 6), (2, 5), (6, 5), (5, 2)] {
+        let total = needed(&cols);
+        if total <= area_width {
+            return cols;
+        }
+        if let Some((_, width)) = cols.iter_mut().find(|(idx, _)| *idx == target_idx) {
+            let drop = width.saturating_sub(floor).min(total - area_width);
+            *width -= drop;
+        }
+    }
+
+    // Below the minimum floor (47 cols), drop lower-priority columns so State fits.
+    for drop_idx in [6usize, 5, 3, 2, 1] {
+        if needed(&cols) <= area_width {
+            break;
+        }
+        cols.retain(|&(idx, _)| idx != drop_idx);
+    }
+    cols
+}
+
+fn span_width(text: &str) -> u16 {
+    u16::try_from(Span::raw(text).width()).unwrap_or(u16::MAX)
 }
 
 fn cells(app: &App, entry: &Entry) -> Vec<Cell<'static>> {
@@ -183,8 +229,7 @@ fn title(app: &App) -> Line<'static> {
 fn elapsed(since: SystemTime) -> String {
     let secs = SystemTime::now()
         .duration_since(since)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     compact(secs)
 }
 
@@ -207,6 +252,6 @@ mod tests {
         let now = SystemTime::now();
         assert_eq!(elapsed(now), "0s");
         assert_eq!(elapsed(now - std::time::Duration::from_secs(90)), "1m");
-        assert_eq!(elapsed(now - std::time::Duration::from_secs(3900)), "1h05");
+        assert_eq!(elapsed(now - std::time::Duration::from_mins(65)), "1h05");
     }
 }

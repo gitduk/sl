@@ -12,6 +12,8 @@ pub mod view;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
@@ -31,29 +33,84 @@ const LOG_REFRESH: Duration = Duration::from_millis(500);
 /// enough when nothing else happens.
 const IDLE_REPAINT: Duration = Duration::from_secs(1);
 
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK: Once = Once::new();
+
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn install() -> Self {
+        PANIC_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let _ = restore();
+                }
+                previous(info);
+            }));
+        });
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        TerminalGuard { active: true }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.active = false;
+        if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+            restore()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active && TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = restore();
+        }
+    }
+}
+
+/// Runs the interactive terminal panel until the user quits or a termination
+/// signal arrives. Running forwards outlive the panel.
+///
+/// # Errors
+/// Returns an error if config loading, runtime directory setup, terminal
+/// setup/teardown, or drawing fails.
 pub fn run(path: PathBuf) -> Result<i32> {
     let mut app = App::new(path)?;
-    let mut terminal = enter()?;
+    crate::report::install_signal_handlers();
+    let (mut terminal, guard) = match enter() {
+        Ok(pair) => pair,
+        Err(e) => {
+            app.release_forwarding();
+            return Err(e);
+        }
+    };
     let outcome = event_loop(&mut terminal, &mut app);
-    let restored = restore();
+    let restored = guard.finish();
     app.release_forwarding();
     outcome?;
     restored?;
     Ok(0)
 }
 
-fn enter() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+fn enter() -> Result<(Terminal<CrosstermBackend<io::Stdout>>, TerminalGuard)> {
     enable_raw_mode()?;
+    let guard = TerminalGuard::install();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
-    Ok(terminal)
+    Ok((terminal, guard))
 }
 
 fn restore() -> Result<()> {
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
+    let raw = disable_raw_mode();
+    let screen = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+    raw?;
+    screen?;
     Ok(())
 }
 
@@ -62,6 +119,10 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
     let mut next_repaint = Instant::now();
     let mut redraw = true;
     loop {
+        if crate::report::take_signal() {
+            app.quit = true;
+            return Ok(());
+        }
         if redraw {
             terminal.draw(|frame| view::draw(frame, app))?;
             redraw = false;
@@ -85,9 +146,9 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
 
         let now = Instant::now();
         if now >= next_log {
-            let log_before = app.log.len();
+            let log_before = app.log.clone();
             app.refresh_log();
-            redraw |= app.log.len() != log_before;
+            redraw |= app.log != log_before;
             next_log = now + LOG_REFRESH;
         }
         if now >= next_repaint {
@@ -125,17 +186,16 @@ mod tests {
     }
 
     /// A panel with rows but no engine, so a draw cannot touch ssh.
-    fn panel(rows: &[&str]) -> App {
-        let dir = std::env::temp_dir().join(format!("sl-tui-{}-{:?}", std::process::id(), rows));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn panel(rows: &[&str]) -> (App, crate::test_support::TempDir) {
+        let dir = crate::test_support::TempDir::new("tui");
         let mut config = Config::default();
         for pattern in rows {
             config.upsert(spec(pattern), true);
         }
-        App {
+        let app = App {
             config,
-            path: dir.join("config.toml"),
-            runtime: RuntimeDir::at(dir.join("rt")),
+            path: dir.path().join("config.toml"),
+            runtime: RuntimeDir::at(dir.path().join("rt")),
             statuses: HashMap::new(),
             selected: 0,
             mode: Mode::Normal,
@@ -145,7 +205,8 @@ mod tests {
             log: Vec::new(),
             sessions: None,
             quit: false,
-        }
+        };
+        (app, dir)
     }
 
     fn screen(app: &mut App, width: u16, height: u16) -> String {
@@ -164,7 +225,7 @@ mod tests {
 
     #[test]
     fn empty_panel_explains_how_to_add_a_row() {
-        let mut app = panel(&[]);
+        let (mut app, _dir) = panel(&[]);
         let text = screen(&mut app, 90, 24);
         assert!(text.contains("No forwards yet"), "{text}");
         assert!(text.contains("host:8000"), "{text}");
@@ -172,7 +233,7 @@ mod tests {
 
     #[test]
     fn table_shows_rows_status_and_key_hints() {
-        let mut app = panel(&["alpha:8000", "8001:beta:8080"]);
+        let (mut app, _dir) = panel(&["alpha:8000", "8001:beta:8080"]);
         app.statuses.insert(
             spec("alpha:8000"),
             Status::Up {
@@ -189,8 +250,54 @@ mod tests {
     }
 
     #[test]
+    fn narrow_terminal_keeps_state_and_all_hints_visible() {
+        let (mut app, _dir) = panel(&["very-long-hostname.internal:8000"]);
+        app.statuses.insert(
+            spec("very-long-hostname.internal:8000"),
+            Status::Up {
+                since: std::time::SystemTime::now(),
+            },
+        );
+        let text_80 = screen(&mut app, 80, 24);
+        assert!(text_80.contains("up"), "{text_80}");
+        for binding in super::keys::BINDINGS {
+            if let Some(label) = binding.bar {
+                assert!(text_80.contains(label), "missing {label} in:\n{text_80}");
+            }
+        }
+
+        let text_60 = screen(&mut app, 60, 20);
+        assert!(text_60.contains("up"), "{text_60}");
+        assert!(text_60.contains("q quit"), "{text_60}");
+
+        app.error("SAVE_ERR_VISIBLE");
+        let text_20 = screen(&mut app, 20, 10);
+        assert!(
+            text_20.contains("SAVE_ERR_VISIBLE"),
+            "detail line must stay visible on 20x10:\n{text_20}"
+        );
+        assert!(
+            text_20.contains("up"),
+            "State must stay visible:\n{text_20}"
+        );
+    }
+
+    #[test]
+    fn cjk_hostname_renders_with_state_visible() {
+        let (mut app, _dir) = panel(&["开发测试机:8000"]);
+        app.statuses.insert(
+            spec("开发测试机:8000"),
+            Status::Up {
+                since: std::time::SystemTime::now(),
+            },
+        );
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("up"), "{text}");
+    }
+
+    #[test]
     fn editor_overlay_shows_the_pattern_and_errors() {
-        let mut app = panel(&[]);
+        let (mut app, _dir) = panel(&[]);
         app.mode = Mode::Editor(Editor {
             input: super::input::TextInput::new("alpha:8x"),
             direction: Direction::Remote,
@@ -217,7 +324,7 @@ mod tests {
 
     #[test]
     fn typing_edits_at_the_cursor() {
-        let mut app = panel(&[]);
+        let (mut app, _dir) = panel(&[]);
         app.new_editor();
         for event in text("8000") {
             keys::handle(&mut app, event);
@@ -237,7 +344,7 @@ mod tests {
 
     #[test]
     fn pasting_a_list_reaches_the_editor_in_one_piece() {
-        let mut app = panel(&[]);
+        let (mut app, _dir) = panel(&[]);
         app.new_editor();
         keys::handle_paste(&mut app, "alpha:8005,9200,16379\n");
         match &app.mode {
@@ -250,7 +357,7 @@ mod tests {
 
     #[test]
     fn q_quits_without_asking_even_with_forwards_running() {
-        let mut app = panel(&["alpha:8000"]);
+        let (mut app, _dir) = panel(&["alpha:8000"]);
         app.statuses.insert(
             spec("alpha:8000"),
             Status::Up {
@@ -263,37 +370,64 @@ mod tests {
     }
 
     #[test]
-    fn pasting_into_the_filter_filters() {
-        let mut app = panel(&["alpha:8000", "beta:9000"]);
+    fn pasting_into_the_filter_filters_and_shows_caret() {
+        let (mut app, _dir) = panel(&["alpha:8000", "beta:9000"]);
         app.filtering = true;
         keys::handle_paste(&mut app, " beta ");
         assert_eq!(app.filter, "beta");
         assert_eq!(app.visible().len(), 1);
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("/beta▏"), "{text}");
+
+        app.filter = "x".repeat(40);
+        let narrow = screen(&mut app, 20, 10);
+        assert!(narrow.contains('▏'), "caret must stay visible:\n{narrow}");
+    }
+
+    #[test]
+    fn c_clears_status_and_ctrl_c_quits_from_overlays() {
+        let (mut app, _dir) = panel(&["alpha:8000"]);
+        app.info("hello");
+        keys::handle(&mut app, key(KeyCode::Char('c')));
+        assert!(app.message.is_none());
+
+        app.new_editor();
+        keys::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(app.quit);
     }
 
     #[test]
     fn capital_r_restarts_every_row() {
-        let mut app = panel(&["alpha:8000", "beta:9000"]);
+        let (mut app, _dir) = panel(&["alpha:8000", "beta:9000"]);
         app.config.forward[1].enabled = false;
         keys::handle(&mut app, key(KeyCode::Char('R')));
         assert!(app.config.forward.iter().all(|entry| entry.enabled));
     }
 
     #[test]
-    fn ctrl_letter_does_not_reach_a_single_letter_action() {
-        let mut app = panel(&["alpha:8000"]);
+    fn modified_letters_do_not_reach_single_letter_actions() {
+        let (mut app, _dir) = panel(&["alpha:8000"]);
         keys::handle(
             &mut app,
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
         );
         assert!(app.message.is_none(), "ctrl+r must not restart the row");
+        keys::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+        );
+        assert!(!app.quit, "alt+q must not quit");
     }
 
     #[test]
     fn help_overlay_lists_the_keys() {
-        let mut app = panel(&["alpha:8000"]);
+        let (mut app, _dir) = panel(&["alpha:8000"]);
         app.mode = Mode::Help;
         let text = screen(&mut app, 100, 34);
         assert!(text.contains("restart the selected forward"), "{text}");
+        assert!(text.contains("clear status message"), "{text}");
     }
 }

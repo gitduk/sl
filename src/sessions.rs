@@ -18,6 +18,10 @@ use crate::runtime::{RuntimeDir, SessionRecord};
 
 const TICK: Duration = Duration::from_millis(50);
 const IDLE_TICK: Duration = Duration::from_millis(100);
+const MAX_RETRY_SECS: u64 = 86_400;
+const MAX_UP_GRACE_MS: u64 = 60_000;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const SIGTERM_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -29,6 +33,7 @@ pub enum Status {
 }
 
 impl Status {
+    #[must_use]
     pub fn is_up(&self) -> bool {
         matches!(self, Status::Up { .. })
     }
@@ -40,10 +45,20 @@ pub struct SessionEvent {
     pub status: Status,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Request {
     SetRunning(ForwardSpec, bool),
     Restart(ForwardSpec),
+    Remove(ForwardSpec),
+    /// Stops `old` and waits for its ssh to exit before starting `next`, so
+    /// switching hosts on one local listen port cannot race over bind(2).
+    Replace {
+        old: ForwardSpec,
+        next: Vec<ForwardSpec>,
+    },
+    /// Processes all earlier queued requests (notably pending removals), then
+    /// marks the engine released so remaining tunnels outlive the panel.
+    DrainAndRelease(mpsc::SyncSender<()>),
 }
 
 #[derive(Debug, Clone)]
@@ -52,20 +67,30 @@ pub struct EngineConfig {
     pub runtime: RuntimeDir,
     pub ssh_program: PathBuf,
     pub batch_mode: bool,
+    pub adopt_existing: bool,
 }
 
 impl EngineConfig {
+    #[must_use]
     pub fn new(options: Options, runtime: RuntimeDir) -> Self {
         EngineConfig {
             options,
             runtime,
             ssh_program: PathBuf::from("ssh"),
             batch_mode: false,
+            adopt_existing: true,
         }
     }
 
+    #[must_use]
     pub fn batch_mode(mut self, on: bool) -> Self {
         self.batch_mode = on;
+        self
+    }
+
+    #[must_use]
+    pub fn adopt_existing(mut self, on: bool) -> Self {
+        self.adopt_existing = on;
         self
     }
 }
@@ -75,6 +100,12 @@ struct RowCtl {
     running: AtomicBool,
     /// Cut the current ssh and start a fresh one right away.
     restart: AtomicBool,
+    /// True once this row has been deleted and its supervisor should exit.
+    removed: AtomicBool,
+    /// Set by `supervise` on exit so callers can wait cleanly for teardown.
+    done: AtomicBool,
+    /// True while `pid` belongs to an adopted ssh (re-verified before signalling).
+    adopted: AtomicBool,
     pid: AtomicU32,
     shutdown: Arc<AtomicBool>,
     /// Set when the handle is released: supervise stops watching, the ssh stays.
@@ -86,15 +117,20 @@ impl RowCtl {
         RowCtl {
             running: AtomicBool::new(running),
             restart: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
             pid: AtomicU32::new(0),
             shutdown,
             released,
         }
     }
 
-    /// True once this row must be left alone: shutting down, or handed over.
+    /// True once this row must be left alone: shutting down, removed, or handed over.
     fn finished(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst) || self.released.load(Ordering::SeqCst)
+        self.shutdown.load(Ordering::SeqCst)
+            || self.released.load(Ordering::SeqCst)
+            || self.removed.load(Ordering::SeqCst)
     }
 
     fn is_running(&self) -> bool {
@@ -102,25 +138,30 @@ impl RowCtl {
     }
 
     fn stopping(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst) || !self.is_running()
-    }
-
-    /// Clears the slot before signalling so a recycled pid is never hit twice.
-    fn kill_pid(&self) {
-        let pid = self.pid.swap(0, Ordering::SeqCst);
-        signal(pid);
+        self.shutdown.load(Ordering::SeqCst)
+            || self.removed.load(Ordering::SeqCst)
+            || !self.is_running()
     }
 
     fn set_running(&self, on: bool) {
         self.running.store(on, Ordering::SeqCst);
-        if !on {
-            self.kill_pid();
-        }
     }
 
     fn restart(&self) {
         self.restart.store(true, Ordering::SeqCst);
-        self.kill_pid();
+    }
+
+    fn remove(&self) {
+        self.removed.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+struct DoneGuard(Arc<RowCtl>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
     }
 }
 
@@ -143,6 +184,9 @@ struct Engine {
     released: Arc<AtomicBool>,
     evt_tx: Sender<SessionEvent>,
     ctls: Arc<Mutex<HashMap<ForwardSpec, Arc<RowCtl>>>>,
+    /// Supervisors currently tearing down via `Remove`/`Replace`, retained so
+    /// `shutdown()` waits for them to exit too.
+    removing: Arc<Mutex<Vec<Arc<RowCtl>>>>,
 }
 
 impl Engine {
@@ -153,10 +197,7 @@ impl Engine {
             self.released.clone(),
         ));
         {
-            let mut map = match self.ctls.lock() {
-                Ok(map) => map,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut map = lock_ctls(&self.ctls);
             if map.contains_key(spec) {
                 return;
             }
@@ -165,7 +206,7 @@ impl Engine {
         let spec = spec.clone();
         let cfg = self.cfg.clone();
         let evt_tx = self.evt_tx.clone();
-        thread::spawn(move || supervise(spec, cfg, ctl, evt_tx));
+        thread::spawn(move || supervise(&spec, &cfg, &ctl, &evt_tx));
     }
 }
 
@@ -176,6 +217,10 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// Starts the session dispatcher and one supervisor thread per row.
+    ///
+    /// # Errors
+    /// Returns an error if the runtime directory cannot be created or secured.
     pub fn start(rows: Vec<(ForwardSpec, bool)>, cfg: EngineConfig) -> Result<Sessions> {
         cfg.runtime.ensure()?;
         let (evt_tx, evt_rx) = mpsc::channel::<SessionEvent>();
@@ -191,12 +236,13 @@ impl Sessions {
             released: released.clone(),
             evt_tx: evt_tx.clone(),
             ctls: ctls.clone(),
+            removing: Arc::new(Mutex::new(Vec::new())),
         };
         for (spec, running) in rows {
             engine.spawn_row(&spec, running);
         }
         let dispatch_engine = engine.clone();
-        thread::spawn(move || dispatch(cmd_rx, dispatch_engine));
+        thread::spawn(move || dispatch(&cmd_rx, &dispatch_engine));
 
         Ok(Sessions {
             cmd_tx,
@@ -205,6 +251,7 @@ impl Sessions {
         })
     }
 
+    #[must_use]
     pub fn events(&self) -> &Receiver<SessionEvent> {
         &self.evt_rx
     }
@@ -221,56 +268,51 @@ impl Sessions {
         self.send(Request::Restart(spec.clone()));
     }
 
+    pub fn remove(&self, spec: &ForwardSpec) {
+        self.send(Request::Remove(spec.clone()));
+    }
+
+    pub fn replace(&self, old: &ForwardSpec, next: Vec<ForwardSpec>) {
+        self.send(Request::Replace {
+            old: old.clone(),
+            next,
+        });
+    }
+
+    #[must_use]
     pub fn pid_of(&self, spec: &ForwardSpec) -> u32 {
         self.engine
             .ctls
             .lock()
-            .map(|ctls| {
-                ctls.get(spec)
-                    .map(|ctl| ctl.pid.load(Ordering::SeqCst))
-                    .unwrap_or(0)
-            })
+            .ok()
+            .and_then(|ctls| ctls.get(spec).map(|ctl| ctl.pid.load(Ordering::SeqCst)))
             .unwrap_or(0)
     }
 
-    /// Hands the running forwards over to nobody: the panel calls this on quit
-    /// so the tunnels survive it, and a later panel adopts them.
+    /// Drains already-queued removals/replacements, then hands the remaining
+    /// running forwards over so they survive panel exit for the next panel to
+    /// adopt.
     pub fn release(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        if self.cmd_tx.send(Request::DrainAndRelease(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(SHUTDOWN_TIMEOUT);
+        }
         self.engine.released.store(true, Ordering::SeqCst);
     }
 
-    /// Stops every child and waits (bounded) for them to leave, escalating to
-    /// SIGKILL so no ssh outlives the caller.
+    /// Stops every supervisor (including in-flight removals) and waits
+    /// (bounded) for all owned children and records to finish tearing down.
     pub fn shutdown(&self) {
         self.engine.shutdown.store(true, Ordering::SeqCst);
-        let ctls = match self.engine.ctls.lock() {
-            Ok(ctls) => ctls,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let pids: Vec<u32> = ctls
-            .values()
-            .filter_map(|ctl| {
-                let pid = ctl.pid.swap(0, Ordering::SeqCst);
-                (pid != 0).then_some(pid)
-            })
-            .collect();
-        drop(ctls);
-        for pid in &pids {
-            signal(*pid);
+        let mut active: Vec<Arc<RowCtl>> = lock_ctls(&self.engine.ctls).values().cloned().collect();
+        if let Ok(removing) = self.engine.removing.lock() {
+            active.extend(removing.iter().cloned());
+        } else if let Err(poisoned) = self.engine.removing.lock() {
+            active.extend(poisoned.into_inner().iter().cloned());
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline
-            && pids.iter().any(|pid| crate::runtime::process_alive(*pid))
-        {
-            thread::sleep(TICK);
-        }
-        for pid in pids {
-            if crate::runtime::process_alive(pid) {
-                // SAFETY: SIGKILL to a pid we started and already SIGTERMed.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        for ctl in active {
+            wait_done_until(&ctl, deadline);
         }
     }
 }
@@ -283,37 +325,169 @@ impl Drop for Sessions {
     }
 }
 
-fn dispatch(rx: Receiver<Request>, engine: Engine) {
+fn dispatch(rx: &Receiver<Request>, engine: &Engine) {
     while let Ok(request) = rx.recv() {
         if engine.shutdown.load(Ordering::SeqCst) || engine.released.load(Ordering::SeqCst) {
             return;
         }
-        let mut missing: Option<ForwardSpec> = None;
-        {
-            let map = match engine.ctls.lock() {
-                Ok(map) => map,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            match request {
-                Request::SetRunning(spec, on) => match map.get(&spec) {
-                    Some(ctl) => ctl.set_running(on),
-                    None if on => missing = Some(spec),
-                    None => {}
-                },
-                Request::Restart(spec) => match map.get(&spec) {
-                    Some(ctl) if ctl.is_running() => ctl.restart(),
-                    Some(ctl) => ctl.set_running(true),
-                    None => missing = Some(spec),
-                },
+        match request {
+            Request::SetRunning(spec, on) => start_or_toggle(engine, spec, on),
+            Request::Restart(spec) => {
+                let missing = {
+                    let map = lock_ctls(&engine.ctls);
+                    match map.get(&spec) {
+                        Some(ctl) if ctl.is_running() => {
+                            ctl.restart();
+                            None
+                        }
+                        Some(ctl) => {
+                            ctl.set_running(true);
+                            None
+                        }
+                        None => Some(spec),
+                    }
+                };
+                if let Some(spec) = missing {
+                    engine.spawn_row(&spec, true);
+                }
             }
-        }
-        if let Some(spec) = missing {
-            engine.spawn_row(&spec, true);
+            Request::Remove(spec) => remove_and_wait(engine, &spec),
+            Request::Replace { old, next } => {
+                remove_and_wait(engine, &old);
+                for spec in next {
+                    start_or_toggle(engine, spec, true);
+                }
+            }
+            Request::DrainAndRelease(ack) => {
+                engine.released.store(true, Ordering::SeqCst);
+                let _ = ack.send(());
+                return;
+            }
         }
     }
 }
 
-fn supervise(spec: ForwardSpec, cfg: EngineConfig, ctl: Arc<RowCtl>, evt: Sender<SessionEvent>) {
+fn remove_and_wait(engine: &Engine, spec: &ForwardSpec) {
+    let removed = {
+        let mut map = lock_ctls(&engine.ctls);
+        let entry = map.remove(spec);
+        if let Some(ctl) = &entry {
+            let mut removing = match engine.removing.lock() {
+                Ok(list) => list,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            removing.push(ctl.clone());
+        }
+        entry
+    };
+    if let Some(ctl) = removed {
+        ctl.remove();
+        wait_done_until(&ctl, Instant::now() + SHUTDOWN_TIMEOUT);
+        let mut removing = match engine.removing.lock() {
+            Ok(list) => list,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        removing.retain(|item| !Arc::ptr_eq(item, &ctl));
+    }
+}
+
+fn start_or_toggle(engine: &Engine, spec: ForwardSpec, on: bool) {
+    let missing = {
+        let map = lock_ctls(&engine.ctls);
+        match map.get(&spec) {
+            Some(ctl) => {
+                ctl.set_running(on);
+                None
+            }
+            None if on => Some(spec),
+            None => None,
+        }
+    };
+    if let Some(spec) = missing {
+        engine.spawn_row(&spec, true);
+    }
+}
+
+fn lock_ctls(
+    ctls: &Mutex<HashMap<ForwardSpec, Arc<RowCtl>>>,
+) -> std::sync::MutexGuard<'_, HashMap<ForwardSpec, Arc<RowCtl>>> {
+    match ctls.lock() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_done_until(ctl: &RowCtl, deadline: Instant) {
+    while !ctl.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(TICK);
+    }
+}
+
+fn terminate_adopted(pid: u32, spec: &ForwardSpec) {
+    if let Some(pidfd) = open_pidfd(pid) {
+        if !crate::runtime::process_carries_forward(pid, spec) {
+            // SAFETY: `pidfd` is an open fd returned by `pidfd_open`.
+            unsafe { libc::close(pidfd) };
+            return;
+        }
+        send_pidfd_signal(pidfd, libc::SIGTERM);
+        wait_while_alive(&[pid], SIGTERM_WAIT);
+        if crate::runtime::process_alive(pid) {
+            send_pidfd_signal(pidfd, libc::SIGKILL);
+            wait_while_alive(&[pid], Duration::from_millis(500));
+        }
+        // SAFETY: `pidfd` is an open fd returned by `pidfd_open`.
+        unsafe { libc::close(pidfd) };
+        return;
+    }
+
+    if !crate::runtime::process_carries_forward(pid, spec) {
+        return;
+    }
+    send_signal(pid, libc::SIGTERM);
+    wait_while_alive(&[pid], SIGTERM_WAIT);
+    if crate::runtime::process_alive(pid) && crate::runtime::process_carries_forward(pid, spec) {
+        send_signal(pid, libc::SIGKILL);
+        wait_while_alive(&[pid], Duration::from_millis(500));
+    }
+}
+
+fn open_pidfd(pid: u32) -> Option<libc::c_int> {
+    let raw = pid_to_raw(pid)?;
+    // SAFETY: SYS_pidfd_open(pid, 0) takes a positive pid and flags=0; returns
+    // a new fd or -1 on error (e.g., ENOSYS on older kernels).
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw, 0u32) };
+    (fd >= 0).then(|| i32::try_from(fd).ok()).flatten()
+}
+
+fn send_pidfd_signal(pidfd: libc::c_int, sig: libc::c_int) {
+    // SAFETY: `pidfd` is a valid fd from `pidfd_open`; null siginfo and flags=0
+    // send `sig` strictly to the process bound to `pidfd` (no PID reuse).
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        );
+    }
+}
+
+fn wait_while_alive(pids: &[u32], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && pids.iter().any(|&pid| crate::runtime::process_alive(pid)) {
+        thread::sleep(TICK);
+    }
+}
+
+fn supervise(
+    spec: &ForwardSpec,
+    cfg: &EngineConfig,
+    ctl: &Arc<RowCtl>,
+    evt: &Sender<SessionEvent>,
+) {
+    let _done = DoneGuard(ctl.clone());
     let mut attempt: u32 = 0;
     let mut stopped_announced = false;
 
@@ -323,7 +497,7 @@ fn supervise(spec: ForwardSpec, cfg: EngineConfig, ctl: Arc<RowCtl>, evt: Sender
         }
         if !ctl.is_running() {
             if !stopped_announced {
-                publish(&evt, &spec, Status::Stopped);
+                publish(evt, spec, Status::Stopped);
                 stopped_announced = true;
             }
             thread::sleep(IDLE_TICK);
@@ -331,32 +505,50 @@ fn supervise(spec: ForwardSpec, cfg: EngineConfig, ctl: Arc<RowCtl>, evt: Sender
         }
         stopped_announced = false;
 
-        let outcome = run_session(&spec, &cfg, &ctl, &evt);
+        // Clear any restart requested while idle or sleeping so run_child does
+        // not spawn a process only to kill it immediately.
+        if ctl.restart.swap(false, Ordering::SeqCst) {
+            attempt = 0;
+        }
+
+        let (outcome, run_pid) = run_session(spec, cfg, ctl, evt);
         ctl.pid.store(0, Ordering::SeqCst);
-        let _ = cfg.runtime.remove_record(&spec);
+        ctl.adopted.store(false, Ordering::SeqCst);
+        if !ctl.released.load(Ordering::SeqCst) {
+            if let Some(pid) = run_pid {
+                let _ = cfg.runtime.remove_record_if_pid(spec, pid);
+            }
+            if ctl.removed.load(Ordering::SeqCst) {
+                let _ = cfg.runtime.remove_log(spec);
+            }
+        }
 
         if ctl.finished() {
             return;
         }
         let restarted = ctl.restart.swap(false, Ordering::SeqCst);
-        match outcome {
-            Outcome::Interrupted => continue,
-            Outcome::SpawnFailed(reason) => {
-                fail(&evt, &spec, reason, &mut attempt, &cfg, &ctl);
-            }
-            Outcome::Exited { status, reason } => {
+        if ctl.stopping() {
+            continue;
+        }
+        let failure_reason = match outcome {
+            Outcome::Interrupted => {
                 if restarted {
                     attempt = 0;
-                    continue;
                 }
-                let reason = reason.unwrap_or_else(|| match status {
-                    Some(status) => format!("ssh exited with {status}"),
-                    None => "ssh exited".to_string(),
-                });
-                fail(&evt, &spec, reason, &mut attempt, &cfg, &ctl);
+                continue;
             }
-        }
+            Outcome::SpawnFailed(reason) => reason,
+            Outcome::Exited { status, reason } => reason.unwrap_or_else(|| match status {
+                Some(status) => format!("ssh exited with {status}"),
+                None => "ssh exited".to_string(),
+            }),
+        };
         if restarted {
+            attempt = 0;
+            continue;
+        }
+        fail(evt, spec, failure_reason, &mut attempt, cfg, ctl);
+        if ctl.restart.swap(false, Ordering::SeqCst) {
             attempt = 0;
         }
     }
@@ -371,14 +563,17 @@ fn fail(
     ctl: &RowCtl,
 ) {
     publish(evt, spec, Status::Failed { reason });
-    *attempt += 1;
-    let retry = Duration::from_secs(cfg.options.retry_secs.max(1));
+    *attempt = attempt.saturating_add(1);
+    let retry = Duration::from_secs(cfg.options.retry_secs.clamp(1, MAX_RETRY_SECS));
+    let retry_at = Instant::now()
+        .checked_add(retry)
+        .unwrap_or_else(Instant::now);
     publish(
         evt,
         spec,
         Status::Waiting {
             attempt: *attempt,
-            retry_at: Instant::now() + retry,
+            retry_at,
         },
     );
     sleep_interruptible(retry, ctl);
@@ -400,23 +595,23 @@ fn run_session(
     cfg: &EngineConfig,
     ctl: &RowCtl,
     evt: &Sender<SessionEvent>,
-) -> Outcome {
-    match adoptable(spec, cfg) {
-        Some(record) => watch_adopted(spec, cfg, ctl, evt, record),
-        None => run_child(spec, cfg, ctl, evt),
+) -> (Outcome, Option<u32>) {
+    if cfg.adopt_existing
+        && let Some(record) = adopted(&cfg.runtime, spec)
+    {
+        return watch_adopted(spec, cfg, ctl, evt, &record);
     }
-}
-
-fn adoptable(spec: &ForwardSpec, cfg: &EngineConfig) -> Option<SessionRecord> {
-    adopted(&cfg.runtime, spec)
+    run_child(spec, cfg, ctl, evt)
 }
 
 /// The record of a forward that is already running and belongs to this row:
-/// written by a previous panel and matched by command line.
+/// written by a previous panel and matched strictly by executable, flag,
+/// forwarding argument, and host.
+#[must_use]
 pub fn adopted(runtime: &RuntimeDir, spec: &ForwardSpec) -> Option<SessionRecord> {
     let record = runtime.record_for(spec)?;
     if !crate::runtime::process_alive(record.ssh_pid)
-        || !crate::runtime::process_carries(record.ssh_pid, &spec.forward_arg())
+        || !crate::runtime::process_carries_forward(record.ssh_pid, spec)
     {
         return None;
     }
@@ -424,15 +619,17 @@ pub fn adopted(runtime: &RuntimeDir, spec: &ForwardSpec) -> Option<SessionRecord
 }
 
 /// Watches an adopted ssh that we did not spawn: there is no `Child` to wait
-/// on, so liveness is polled and killing goes through the recorded pid.
+/// on, so liveness is polled and stopping pins/re-verifies the process before
+/// signalling and waiting for exit.
 fn watch_adopted(
     spec: &ForwardSpec,
     cfg: &EngineConfig,
     ctl: &RowCtl,
     evt: &Sender<SessionEvent>,
-    record: SessionRecord,
-) -> Outcome {
+    record: &SessionRecord,
+) -> (Outcome, Option<u32>) {
     let pid = record.ssh_pid;
+    ctl.adopted.store(true, Ordering::SeqCst);
     ctl.pid.store(pid, Ordering::SeqCst);
     publish(
         evt,
@@ -441,18 +638,26 @@ fn watch_adopted(
             since: UNIX_EPOCH + Duration::from_secs(record.started_at),
         },
     );
+    let mut ticks = 0u8;
     loop {
+        if ctl.released.load(Ordering::SeqCst) {
+            return (Outcome::Interrupted, Some(pid));
+        }
         if ctl.stopping() || ctl.restart.load(Ordering::SeqCst) {
-            ctl.kill_pid();
-            return Outcome::Interrupted;
+            terminate_adopted(pid, spec);
+            return (Outcome::Interrupted, Some(pid));
         }
-        if !crate::runtime::process_alive(pid) {
-            return Outcome::Exited {
-                status: None,
-                reason: cfg.runtime.last_log_line(spec),
-            };
+        if ticks == 0 && !crate::runtime::process_alive(pid) {
+            return (
+                Outcome::Exited {
+                    status: None,
+                    reason: cfg.runtime.last_log_line(spec),
+                },
+                Some(pid),
+            );
         }
-        thread::sleep(Duration::from_millis(250));
+        ticks = (ticks + 1) % 5;
+        thread::sleep(TICK);
     }
 }
 
@@ -461,83 +666,115 @@ fn run_child(
     cfg: &EngineConfig,
     ctl: &RowCtl,
     evt: &Sender<SessionEvent>,
-) -> Outcome {
+) -> (Outcome, Option<u32>) {
+    if ctl.finished() || ctl.stopping() {
+        return (Outcome::Interrupted, None);
+    }
     // Only a real spawn is "starting"; an adopted forward is already up, and
     // announcing Starting for it would flash a placeholder on the first frame.
     publish(evt, spec, Status::Starting);
     let log = match cfg.runtime.open_log(spec) {
         Ok(log) => log,
-        Err(e) => return Outcome::SpawnFailed(format!("cannot open log: {e}")),
+        Err(e) => return (Outcome::SpawnFailed(format!("cannot open log: {e}")), None),
     };
+    if ctl.finished() || ctl.stopping() {
+        return (Outcome::Interrupted, None);
+    }
     let mut command = Command::new(&cfg.ssh_program);
     command
         .args(ssh_args(spec, cfg))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    // SAFETY: setsid(2) only puts the child in its own session, so closing the
-    // terminal the panel ran in cannot hang the tunnel up.
+    // SAFETY: setsid(2) is async-signal-safe per POSIX and runs between fork
+    // and exec with no allocations or locks; it puts ssh in its own session so
+    // closing the terminal cannot hang the tunnel up.
     unsafe {
         command.pre_exec(|| {
-            libc::setsid();
+            let _ = libc::setsid();
             Ok(())
         });
     }
 
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return Outcome::SpawnFailed(format!("cannot spawn ssh: {e}")),
+        Err(e) => return (Outcome::SpawnFailed(format!("cannot spawn ssh: {e}")), None),
     };
     let pid = child.id();
     ctl.pid.store(pid, Ordering::SeqCst);
+    if ctl.finished() || ctl.stopping() {
+        terminate_child(&mut child);
+        return (Outcome::Interrupted, Some(pid));
+    }
     let _ = cfg.runtime.write_record(&SessionRecord {
         spec: spec.clone(),
         ssh_pid: pid,
         started_at: now_secs(),
     });
 
-    let grace = Duration::from_millis(cfg.options.up_grace_ms.max(1));
-    let deadline = Instant::now() + grace;
+    let grace = Duration::from_millis(cfg.options.up_grace_ms.clamp(1, MAX_UP_GRACE_MS));
+    let deadline = Instant::now()
+        .checked_add(grace)
+        .unwrap_or_else(Instant::now);
+    let mut announced_up = false;
     loop {
+        if ctl.released.load(Ordering::SeqCst) {
+            return (Outcome::Interrupted, Some(pid));
+        }
         if ctl.stopping() || ctl.restart.load(Ordering::SeqCst) {
-            terminate(&mut child);
-            return Outcome::Interrupted;
+            terminate_child(&mut child);
+            return (Outcome::Interrupted, Some(pid));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                return Outcome::Exited {
-                    status: Some(status),
-                    reason: cfg.runtime.last_log_line(spec),
-                };
+                if ctl.stopping() {
+                    return (Outcome::Interrupted, Some(pid));
+                }
+                return (
+                    Outcome::Exited {
+                        status: Some(status),
+                        reason: cfg.runtime.last_log_line(spec),
+                    },
+                    Some(pid),
+                );
             }
             Ok(None) => {}
             Err(e) => {
-                terminate(&mut child);
-                return Outcome::Exited {
-                    status: None,
-                    reason: Some(format!("cannot watch ssh: {e}")),
-                };
+                terminate_child(&mut child);
+                return (
+                    Outcome::Exited {
+                        status: None,
+                        reason: Some(format!("cannot watch ssh: {e}")),
+                    },
+                    Some(pid),
+                );
             }
         }
-        if Instant::now() >= deadline {
-            break;
+        if !announced_up && Instant::now() >= deadline {
+            announced_up = true;
+            publish(
+                evt,
+                spec,
+                Status::Up {
+                    since: SystemTime::now(),
+                },
+            );
         }
         thread::sleep(TICK);
     }
-
-    publish(
-        evt,
-        spec,
-        Status::Up {
-            since: SystemTime::now(),
-        },
-    );
-    let status = child.wait().ok();
-    let reason = cfg.runtime.last_log_line(spec);
-    Outcome::Exited { status, reason }
 }
 
-fn terminate(child: &mut Child) {
+/// Sends SIGTERM to an unreaped `Child`, waits up to 2s via `try_wait`, then
+/// escalates to SIGKILL and reaps it — zero PID-reuse race across threads.
+fn terminate_child(child: &mut Child) {
+    send_signal(child.id(), libc::SIGTERM);
+    let deadline = Instant::now() + SIGTERM_WAIT;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        thread::sleep(TICK);
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -552,7 +789,13 @@ fn ssh_args(spec: &ForwardSpec, cfg: &EngineConfig) -> Vec<String> {
         "-o".into(),
         format!("ServerAliveCountMax={}", cfg.options.keepalive_count_max),
         "-o".into(),
-        "WarnWeakCrypto=no".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "IgnoreUnknown=WarnWeakCrypto".into(),
+        "-o".into(),
+        "WarnWeakCrypto=no-pq-kex".into(),
         "-o".into(),
         "ConnectTimeout=10".into(),
     ];
@@ -560,12 +803,9 @@ fn ssh_args(spec: &ForwardSpec, cfg: &EngineConfig) -> Vec<String> {
         args.push("-o".into());
         args.push("BatchMode=yes".into());
     }
-    let mode = match spec.direction {
-        crate::forward::Direction::Local => "-L",
-        crate::forward::Direction::Remote => "-R",
-    };
-    args.push(mode.to_string());
+    args.push(spec.direction.mode_flag().to_string());
     args.push(spec.forward_arg());
+    args.push("--".into());
     args.push(spec.host.to_string());
     args
 }
@@ -584,13 +824,19 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-fn signal(pid: u32) {
-    if pid == 0 {
+fn pid_to_raw(pid: u32) -> Option<libc::pid_t> {
+    let raw = libc::pid_t::try_from(pid).ok()?;
+    (raw > 0).then_some(raw)
+}
+
+fn send_signal(pid: u32, sig: libc::c_int) {
+    let Some(raw) = pid_to_raw(pid) else {
         return;
-    }
-    // SAFETY: kill(2) with a pid we recorded; ESRCH is the only cost of a race.
+    };
+    // SAFETY: `raw` is strictly positive (> 0), so kill(2) targets one process
+    // only (never 0, -1, or a negative process group); ESRCH is benign on race.
     unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        libc::kill(raw, sig);
     }
 }
 
@@ -649,13 +895,22 @@ mod tests {
     }
 
     #[test]
+    fn pid_to_raw_rejects_zero_and_wrapping_values() {
+        assert_eq!(pid_to_raw(0), None);
+        assert_eq!(pid_to_raw(1), Some(1));
+        assert_eq!(pid_to_raw(i32::MAX as u32), Some(i32::MAX));
+        assert_eq!(pid_to_raw(i32::MAX as u32 + 1), None);
+        assert_eq!(pid_to_raw(u32::MAX), None);
+    }
+
+    #[test]
     fn failed_spawn_reports_the_ssh_reason_then_waits() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-fail-{}", std::process::id()));
+        let temp = crate::test_support::TempDir::new("sess-fail");
         let program = fake_ssh(
-            &dir,
+            temp.path(),
             "echo 'bind [127.0.0.1]:8000: Address already in use' >&2\nexit 255",
         );
-        let cfg = engine("fail", &dir, program, 1);
+        let cfg = engine("fail", temp.path(), program, 1);
         let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
@@ -667,7 +922,7 @@ mod tests {
         );
         match failed {
             Status::Failed { reason } => {
-                assert!(reason.contains("Address already in use"), "{reason}")
+                assert!(reason.contains("Address already in use"), "{reason}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -681,42 +936,100 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         sessions.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn running_child_comes_up_then_stops_on_request() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-up-{}", std::process::id()));
-        let program = fake_ssh(&dir, "sleep 30");
-        let cfg = engine("up", &dir, program, 1);
-        let spec = spec("8001:alpha:8000");
-        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
-        let rx = sessions.events();
-
-        next_status(rx, |s| s.is_up(), Duration::from_secs(5));
-        assert!(sessions.pid_of(&spec) != 0);
-
-        sessions.set_running(&spec, false);
-        next_status(rx, |s| matches!(s, Status::Stopped), Duration::from_secs(5));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sessions.pid_of(&spec) != 0 && Instant::now() < deadline {
-            thread::sleep(TICK);
-        }
-        assert_eq!(sessions.pid_of(&spec), 0);
-        sessions.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restart_replaces_the_child() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-restart-{}", std::process::id()));
-        let program = fake_ssh(&dir, "sleep 30");
-        let cfg = engine("restart", &dir, program, 1);
+    fn restart_during_waiting_spawns_once_and_resets_attempt() {
+        let temp = crate::test_support::TempDir::new("sess-wait-restart");
+        let counter = temp.path().join("count");
+        let body = format!(
+            "echo x >> '{}'\necho 'connection refused' >&2\nexit 255",
+            counter.display()
+        );
+        let program = fake_ssh(temp.path(), &body);
+        let cfg = engine("wait-restart", temp.path(), program, 30);
         let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
-        next_status(rx, |s| s.is_up(), Duration::from_secs(5));
+        next_status(
+            rx,
+            |s| matches!(s, Status::Waiting { attempt: 1, .. }),
+            Duration::from_secs(5),
+        );
+        sessions.restart(&spec);
+        let waiting = next_status(
+            rx,
+            |s| matches!(s, Status::Waiting { .. }),
+            Duration::from_secs(5),
+        );
+        match waiting {
+            Status::Waiting { attempt, .. } => {
+                assert_eq!(attempt, 1, "restart during wait must reset attempt");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let lines = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(
+            lines, 2,
+            "must spawn exactly once after restart during wait"
+        );
+        sessions.shutdown();
+    }
+
+    #[test]
+    fn running_child_comes_up_then_stops_on_request() {
+        let temp = crate::test_support::TempDir::new("sess-up");
+        let program = fake_ssh(temp.path(), "sleep 30");
+        let cfg = engine("up", temp.path(), program, 1);
+        let runtime = cfg.runtime.clone();
+        let spec = spec("8001:alpha:8000");
+        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
+        let rx = sessions.events();
+
+        next_status(rx, Status::is_up, Duration::from_secs(5));
+        assert!(sessions.pid_of(&spec) != 0);
+        assert!(runtime.record_for(&spec).is_some());
+
+        sessions.set_running(&spec, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_stopped = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(ev) => {
+                    assert!(
+                        !matches!(ev.status, Status::Failed { .. } | Status::Waiting { .. }),
+                        "manual stop must not emit {:?}",
+                        ev.status
+                    );
+                    if matches!(ev.status, Status::Stopped) {
+                        saw_stopped = true;
+                        break;
+                    }
+                }
+                Err(e) => panic!("expected Stopped: {e}"),
+            }
+        }
+        assert!(saw_stopped);
+        assert_eq!(sessions.pid_of(&spec), 0);
+        assert!(
+            runtime.record_for(&spec).is_none(),
+            "stop must remove the session record"
+        );
+        sessions.shutdown();
+    }
+
+    #[test]
+    fn restart_replaces_the_child() {
+        let temp = crate::test_support::TempDir::new("sess-restart");
+        let program = fake_ssh(temp.path(), "sleep 30");
+        let cfg = engine("restart", temp.path(), program, 1);
+        let spec = spec("alpha:8000");
+        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
+        let rx = sessions.events();
+
+        next_status(rx, Status::is_up, Duration::from_secs(5));
         let first = sessions.pid_of(&spec);
         sessions.restart(&spec);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -730,41 +1043,166 @@ mod tests {
         }
         assert_ne!(first, second, "restart must spawn a new child");
         sessions.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stopped_row_waits_for_a_start_request() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-idle-{}", std::process::id()));
-        let program = fake_ssh(&dir, "sleep 30");
-        let cfg = engine("idle", &dir, program, 1);
+        let temp = crate::test_support::TempDir::new("sess-idle");
+        let program = fake_ssh(temp.path(), "sleep 30");
+        let cfg = engine("idle", temp.path(), program, 1);
         let spec = spec("alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), false)], cfg).unwrap();
         let rx = sessions.events();
 
         next_status(rx, |s| matches!(s, Status::Stopped), Duration::from_secs(5));
         sessions.set_running(&spec, true);
-        next_status(rx, |s| s.is_up(), Duration::from_secs(5));
+        next_status(rx, Status::is_up, Duration::from_secs(5));
         sessions.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_stops_the_child_and_drops_its_supervisor() {
+        let temp = crate::test_support::TempDir::new("sess-remove");
+        let program = fake_ssh(temp.path(), "exec sleep 30");
+        let cfg = engine("remove", temp.path(), program, 1);
+        let runtime = cfg.runtime.clone();
+        let spec = spec("alpha:8000");
+        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
+        let rx = sessions.events();
+
+        next_status(rx, Status::is_up, Duration::from_secs(5));
+        let pid = sessions.pid_of(&spec);
+        sessions.remove(&spec);
+        sessions.release();
+        drop(sessions);
+        assert!(
+            !crate::runtime::process_alive(pid),
+            "release must drain queued remove"
+        );
+        assert!(runtime.record_for(&spec).is_none());
+        assert!(!runtime.log_path(&spec).exists());
+    }
+
+    #[test]
+    fn replace_stops_old_before_starting_new() {
+        let temp = crate::test_support::TempDir::new("sess-replace");
+        let program = fake_ssh(temp.path(), "exec sleep 30");
+        let cfg = engine("replace", temp.path(), program, 1);
+        let runtime = cfg.runtime.clone();
+        let old = spec("alpha:8000");
+        let new = spec("beta:8000");
+        let sessions = Sessions::start(vec![(old.clone(), true)], cfg).unwrap();
+        let rx = sessions.events();
+
+        next_status(rx, Status::is_up, Duration::from_secs(5));
+        let old_pid = sessions.pid_of(&old);
+        sessions.replace(&old, vec![new.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Ok(ev) = rx.recv_timeout(left)
+                && ev.spec == new
+                && ev.status.is_up()
+            {
+                break;
+            }
+        }
+        assert!(!crate::runtime::process_alive(old_pid));
+        assert!(runtime.record_for(&old).is_none());
+        assert!(runtime.record_for(&new).is_some());
+        sessions.shutdown();
+    }
+
+    #[test]
+    fn adopt_existing_false_ignores_recorded_process() {
+        let temp = crate::test_support::TempDir::new("sess-no-adopt");
+        let spec = spec("8004:alpha:8000");
+        let mut stand_in = std::process::Command::new("yes")
+            .arg0("ssh")
+            .args([
+                "--",
+                spec.direction.mode_flag(),
+                &spec.forward_arg(),
+                "--",
+                spec.host.as_str(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawns yes");
+        let runtime = RuntimeDir::at(temp.path().join("rt-no-adopt"));
+        runtime
+            .write_record(&SessionRecord {
+                spec: spec.clone(),
+                ssh_pid: stand_in.id(),
+                started_at: 1_700_000_000,
+            })
+            .unwrap();
+
+        let mut cfg = EngineConfig::new(
+            Options {
+                retry_secs: 1,
+                up_grace_ms: 50,
+                ..Options::default()
+            },
+            runtime,
+        )
+        .adopt_existing(false);
+        cfg.ssh_program = fake_ssh(temp.path(), "exec sleep 30");
+        let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
+        next_status(sessions.events(), Status::is_up, Duration::from_secs(5));
+        assert_ne!(sessions.pid_of(&spec), stand_in.id());
+        sessions.shutdown();
+        assert!(crate::runtime::process_alive(stand_in.id()));
+        let _ = stand_in.kill();
+        let _ = stand_in.wait();
+    }
+
+    #[test]
+    fn huge_option_values_are_clamped_without_panicking() {
+        let temp = crate::test_support::TempDir::new("sess-clamp");
+        let program = fake_ssh(temp.path(), "exit 255");
+        let runtime = RuntimeDir::at(temp.path().join("rt-clamp"));
+        let mut cfg = EngineConfig::new(
+            Options {
+                retry_secs: u64::MAX,
+                up_grace_ms: u64::MAX,
+                ..Options::default()
+            },
+            runtime,
+        );
+        cfg.ssh_program = program;
+        let spec = spec("alpha:8000");
+        let sessions = Sessions::start(vec![(spec, true)], cfg).unwrap();
+        next_status(
+            sessions.events(),
+            |s| matches!(s, Status::Waiting { .. }),
+            Duration::from_secs(5),
+        );
+        sessions.shutdown();
     }
 
     #[test]
     fn adopts_a_running_forward_instead_of_spawning_a_second_ssh() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-adopt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_support::TempDir::new("sess-adopt");
         let spec = spec("8002:alpha:8000");
         let started_at = 1_700_000_000;
 
         // A stand-in for the ssh a previous panel left running.
         let mut stand_in = std::process::Command::new("yes")
-            .arg("--")
-            .arg(spec.forward_arg())
+            .arg0("ssh")
+            .args([
+                "--",
+                spec.direction.mode_flag(),
+                &spec.forward_arg(),
+                "--",
+                spec.host.as_str(),
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawns yes");
-        let runtime = RuntimeDir::at(dir.join("rt-adopt"));
+        let runtime = RuntimeDir::at(temp.path().join("rt-adopt"));
         runtime
             .write_record(&SessionRecord {
                 spec: spec.clone(),
@@ -779,7 +1217,7 @@ mod tests {
             ..Options::default()
         };
         let mut cfg = EngineConfig::new(options, runtime).batch_mode(true);
-        cfg.ssh_program = fake_ssh(&dir, "exit 99");
+        cfg.ssh_program = fake_ssh(temp.path(), "exit 99");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
@@ -802,28 +1240,28 @@ mod tests {
             "must adopt, not respawn"
         );
 
-        let _ = stand_in.kill();
+        // Stopping an adopted forward must terminate it before returning.
+        sessions.set_running(&spec, false);
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while crate::runtime::process_alive(stand_in.id()) && Instant::now() < stop_deadline {
+            thread::sleep(TICK);
+        }
+        assert!(!crate::runtime::process_alive(stand_in.id()));
         let _ = stand_in.wait();
-        next_status(
-            rx,
-            |s| matches!(s, Status::Waiting { .. }),
-            Duration::from_secs(5),
-        );
         sessions.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_released_forward_outlives_its_handle() {
-        let dir = std::env::temp_dir().join(format!("sl-sess-release-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let program = fake_ssh(&dir, "exec sleep 30");
-        let cfg = engine("release", &dir, program, 1);
+        let temp = crate::test_support::TempDir::new("sess-release");
+        let program = fake_ssh(temp.path(), "exec sleep 30");
+        let cfg = engine("release", temp.path(), program, 1);
+        let runtime = cfg.runtime.clone();
         let spec = spec("8003:alpha:8000");
         let sessions = Sessions::start(vec![(spec.clone(), true)], cfg).unwrap();
         let rx = sessions.events();
 
-        next_status(rx, |s| s.is_up(), Duration::from_secs(5));
+        next_status(rx, Status::is_up, Duration::from_secs(5));
         let pid = sessions.pid_of(&spec);
         sessions.release();
         drop(sessions);
@@ -831,8 +1269,12 @@ mod tests {
             crate::runtime::process_alive(pid),
             "a released forward must survive the handle"
         );
+        assert!(
+            runtime.record_for(&spec).is_some(),
+            "release must keep the session record"
+        );
 
-        signal(pid);
+        send_signal(pid, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(2);
         while crate::runtime::process_alive(pid) && Instant::now() < deadline {
             thread::sleep(TICK);
@@ -841,17 +1283,20 @@ mod tests {
             !crate::runtime::process_alive(pid),
             "no respawn after release"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn ssh_args_carry_the_forward_and_batch_mode() {
+    fn ssh_args_carry_safety_and_compat_options() {
         let cfg =
             EngineConfig::new(Options::default(), RuntimeDir::at("/tmp/unused")).batch_mode(true);
         let args = ssh_args(&spec("8001:alpha:8000"), &cfg);
         assert!(args.contains(&"-L".to_string()));
         assert!(args.contains(&"127.0.0.1:8001:localhost:8000".to_string()));
-        assert!(args.contains(&"alpha".to_string()));
+        assert!(args.contains(&"ControlMaster=no".to_string()));
+        assert!(args.contains(&"ControlPath=none".to_string()));
+        assert!(args.contains(&"IgnoreUnknown=WarnWeakCrypto".to_string()));
+        assert!(args.contains(&"WarnWeakCrypto=no-pq-kex".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert_eq!(&args[args.len() - 2..], &["--", "alpha"]);
     }
 }

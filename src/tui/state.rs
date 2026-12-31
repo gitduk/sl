@@ -29,6 +29,7 @@ pub struct Editor {
 }
 
 impl Editor {
+    #[must_use]
     pub fn for_spec(original: Option<ForwardSpec>) -> Self {
         let (pattern, direction) = match &original {
             Some(spec) => (spec.pattern(), spec.direction),
@@ -52,7 +53,7 @@ pub struct Message {
     pub level: Level,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
     Success,
@@ -75,6 +76,11 @@ pub struct App {
 }
 
 impl App {
+    /// Loads config, adopts any live forwards, and starts the session engine.
+    ///
+    /// # Errors
+    /// Returns an error if config loading, runtime directory setup, or engine
+    /// startup fails.
     pub fn new(path: PathBuf) -> Result<App> {
         let config = Config::load(&path)?;
         let runtime = RuntimeDir::resolve()?;
@@ -92,7 +98,7 @@ impl App {
             sessions: None,
             quit: false,
         };
-        app.runtime.prune_dead();
+        let _ = app.runtime.prune_dead();
         app.start_engine()?;
         app.drain_events();
         app.refresh_log();
@@ -150,10 +156,12 @@ impl App {
         applied
     }
 
+    #[must_use]
     pub fn status_ref(&self, spec: &ForwardSpec) -> Option<&Status> {
         self.statuses.get(spec)
     }
 
+    #[must_use]
     pub fn status_of(&self, spec: &ForwardSpec) -> Status {
         self.statuses.get(spec).cloned().unwrap_or(Status::Stopped)
     }
@@ -176,6 +184,7 @@ impl App {
     }
 
     /// Rows in table order: host, then listen port, both ascending.
+    #[must_use]
     pub fn visible(&self) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
         let mut rows: Vec<usize> = self
@@ -196,6 +205,7 @@ impl App {
         rows
     }
 
+    #[must_use]
     pub fn selected_row(&self) -> Option<&Entry> {
         let visible = self.visible();
         visible
@@ -216,17 +226,13 @@ impl App {
             self.selected = 0;
             return;
         }
-        let last = count - 1;
-        let next = self.selected as isize + delta;
-        self.selected = next.clamp(0, last as isize) as usize;
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
         self.refresh_log();
     }
 
     pub fn select(&mut self, index: usize) {
         let count = self.visible().len();
-        if count > 0 {
-            self.selected = index.min(count - 1);
-        }
+        self.selected = if count == 0 { 0 } else { index.min(count - 1) };
         self.refresh_log();
     }
 
@@ -251,37 +257,58 @@ impl App {
         });
     }
 
-    /// Saves the config, reporting a rejection instead of applying it.
-    fn commit(&mut self) -> bool {
-        match self.config.validate() {
-            Ok(()) => match self.config.save(&self.path) {
-                Ok(()) => true,
-                Err(e) => {
-                    self.error(format!("cannot save config: {e}"));
-                    false
-                }
-            },
-            Err(e) => {
-                self.error(e.to_string());
+    /// Validates and writes `next` before touching in-memory config, keeping
+    /// disk, UI state, and engine aligned when saving fails.
+    fn write_config(&self, next: &Config) -> std::result::Result<(), String> {
+        next.validate().map_err(|e| e.to_string())?;
+        next.save(&self.path)
+            .map_err(|e| format!("cannot save config: {e}"))
+    }
+
+    fn save_config(&mut self, next: &Config) -> bool {
+        match self.write_config(next) {
+            Ok(()) => true,
+            Err(message) => {
+                self.error(message);
                 false
             }
         }
     }
 
-    /// Writes `enabled` for these rows and saves the config.
+    fn clear_row_state(&mut self, spec: &ForwardSpec) {
+        self.statuses.remove(spec);
+        // When the engine is running, `supervise` removes the record and log
+        // after the child actually exits so quitting early never orphans ssh.
+        if self.sessions.is_none() {
+            if let Err(e) = self.runtime.remove_record(spec) {
+                self.error(format!("cannot remove record: {e}"));
+            }
+            if let Err(e) = self.runtime.remove_log(spec) {
+                self.error(format!("cannot remove log: {e}"));
+            }
+        }
+    }
+
+    /// Writes `enabled` for these rows and saves the config transactionally.
     fn persist_enabled(&mut self, specs: &[ForwardSpec], run: bool) -> bool {
+        let mut next = self.config.clone();
         for spec in specs {
-            if let Some(entry) = self.config.forward.iter_mut().find(|e| &e.spec == spec) {
+            if let Some(entry) = next.forward.iter_mut().find(|e| &e.spec == spec) {
                 entry.enabled = run;
             }
         }
-        self.commit()
+        if !self.save_config(&next) {
+            return false;
+        }
+        self.config = next;
+        true
     }
 
     /// Writes `enabled` for these rows, saves the config, and tells the engine.
-    fn apply_enabled(&mut self, specs: &[ForwardSpec], run: bool) {
+    /// Returns false when saving fails (leaving the error message intact).
+    fn apply_enabled(&mut self, specs: &[ForwardSpec], run: bool) -> bool {
         if !self.persist_enabled(specs, run) {
-            return;
+            return false;
         }
         if let Some(sessions) = &self.sessions {
             for spec in specs {
@@ -289,6 +316,7 @@ impl App {
             }
         }
         self.clamp_selection();
+        true
     }
 
     pub fn toggle_selected(&mut self) {
@@ -296,12 +324,13 @@ impl App {
             return;
         };
         let run = !entry.enabled;
-        self.apply_enabled(std::slice::from_ref(&entry.spec), run);
-        self.info(format!(
-            "{} {}",
-            if run { "started" } else { "stopped" },
-            entry.spec
-        ));
+        if self.apply_enabled(std::slice::from_ref(&entry.spec), run) {
+            self.info(format!(
+                "{} {}",
+                if run { "started" } else { "stopped" },
+                entry.spec
+            ));
+        }
     }
 
     pub fn restart_selected(&mut self) {
@@ -349,12 +378,13 @@ impl App {
 
     pub fn set_all(&mut self, run: bool) {
         let specs = self.all_specs();
-        self.apply_enabled(&specs, run);
-        self.info(if run {
-            "started all rows"
-        } else {
-            "stopped all rows"
-        });
+        if self.apply_enabled(&specs, run) {
+            self.info(if run {
+                "started all rows"
+            } else {
+                "stopped all rows"
+            });
+        }
     }
 
     pub fn request_delete(&mut self) {
@@ -365,13 +395,16 @@ impl App {
     }
 
     pub fn delete_row(&mut self, spec: &ForwardSpec) {
-        if let Some(sessions) = &self.sessions {
-            sessions.set_running(spec, false);
+        let mut next = self.config.clone();
+        next.remove(spec);
+        if !self.save_config(&next) {
+            return;
         }
-        self.config.remove(spec);
-        let _ = self.runtime.remove_record(spec);
-        self.statuses.remove(spec);
-        let _ = self.commit();
+        self.config = next;
+        if let Some(sessions) = &self.sessions {
+            sessions.remove(spec);
+        }
+        self.clear_row_state(spec);
         self.clamp_selection();
         self.refresh_log();
         self.success(format!("removed {spec}"));
@@ -384,11 +417,11 @@ impl App {
         match row.spec.direction {
             Direction::Local => {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], row.spec.entry.get()));
-                let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+                let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250));
                 match probe {
                     Ok(_) => self.success(format!("127.0.0.1:{} is listening", row.spec.entry)),
                     Err(e) => {
-                        self.error(format!("127.0.0.1:{} not listening: {e}", row.spec.entry))
+                        self.error(format!("127.0.0.1:{} not listening: {e}", row.spec.entry));
                     }
                 }
             }
@@ -423,7 +456,7 @@ impl App {
         };
         if original.is_some() && specs.len() > 1 {
             return self.editor_error(
-                "editing one row takes one pattern; press n to add several".to_string(),
+                "editing one row takes one pattern; press a to add several".to_string(),
             );
         }
 
@@ -436,23 +469,18 @@ impl App {
         for spec in &specs {
             next.upsert(spec.clone(), true);
         }
-        if let Err(e) = next.validate() {
-            return self.editor_error(e.to_string());
+        if let Err(message) = self.write_config(&next) {
+            return self.editor_error(message);
         }
 
         self.config = next;
-        if !self.commit() {
-            return;
-        }
-        if let Some(old) = &original
-            && !specs.contains(old)
-        {
+        let replaced = original.as_ref().filter(|old| !specs.contains(old));
+        if let Some(old) = replaced {
             if let Some(sessions) = &self.sessions {
-                sessions.set_running(old, false);
+                sessions.replace(old, specs.clone());
             }
-            let _ = self.runtime.remove_record(old);
-        }
-        if let Some(sessions) = &self.sessions {
+            self.clear_row_state(old);
+        } else if let Some(sessions) = &self.sessions {
             for spec in &specs {
                 sessions.set_running(spec, true);
             }
@@ -460,18 +488,26 @@ impl App {
 
         self.mode = Mode::Normal;
         let first = specs[0].clone();
-        if let Some(idx) = self.config.position(&first) {
-            self.selected = self
-                .visible()
-                .iter()
-                .position(|visible| *visible == idx)
-                .unwrap_or(self.selected);
-        }
+        let visible = self.visible();
+        let first_visible = specs.iter().find_map(|spec| {
+            let idx = self.config.position(spec)?;
+            visible.iter().position(|&pos| pos == idx)
+        });
+        let hidden = if let Some(pos) = first_visible {
+            self.selected = pos;
+            false
+        } else {
+            self.clamp_selection();
+            !self.filter.is_empty()
+        };
         self.refresh_log();
-        let message = match specs.len() {
+        let mut message = match specs.len() {
             1 => format!("saved {first}"),
             count => format!("saved {count} rows for {}", first.host),
         };
+        if hidden {
+            message.push_str(" (hidden by filter)");
+        }
         self.success(message);
     }
 
@@ -492,12 +528,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::os::unix::process::CommandExt;
     use std::time::SystemTime;
 
     use super::*;
     use crate::forward::ForwardSpec;
     use crate::runtime::SessionRecord;
+    use crate::test_support::TempDir;
 
     fn spec(pattern: &str) -> ForwardSpec {
         let args = vec![pattern.to_string()];
@@ -506,19 +543,16 @@ mod tests {
             .remove(0)
     }
 
-    fn app_with(rows: &[(&str, bool)]) -> App {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let tag = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("sl-app-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn app_with(rows: &[(&str, bool)]) -> (App, TempDir) {
+        let dir = TempDir::new("app");
         let mut config = Config::default();
         for (pattern, enabled) in rows {
             config.upsert(spec(pattern), *enabled);
         }
-        App {
+        let app = App {
             config,
-            path: dir.join("config.toml"),
-            runtime: RuntimeDir::at(dir.join("rt")),
+            path: dir.path().join("config.toml"),
+            runtime: RuntimeDir::at(dir.path().join("rt")),
             statuses: HashMap::new(),
             selected: 0,
             mode: Mode::Normal,
@@ -528,12 +562,13 @@ mod tests {
             log: Vec::new(),
             sessions: None,
             quit: false,
-        }
+        };
+        (app, dir)
     }
 
     #[test]
     fn first_paint_shows_what_the_engine_is_about_to_do() {
-        let mut app = app_with(&[("alpha:8000", true), ("beta:9000", false)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", true), ("beta:9000", false)]);
         app.prime_statuses();
         assert!(matches!(
             app.status_of(&spec("alpha:8000")),
@@ -556,17 +591,23 @@ mod tests {
 
     #[test]
     fn first_paint_reads_a_running_tunnel_from_its_record() {
-        let mut app = app_with(&[("alpha:8000", true)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", true)]);
         let live = spec("alpha:8000");
         let mut stand_in = std::process::Command::new("yes")
-            .arg("--")
-            .arg(live.forward_arg())
+            .arg0("ssh")
+            .args([
+                "--",
+                live.direction.mode_flag(),
+                &live.forward_arg(),
+                "--",
+                live.host.as_str(),
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawns yes");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !crate::runtime::process_carries(stand_in.id(), &live.forward_arg())
+        while !crate::runtime::process_carries_forward(stand_in.id(), &live)
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(20));
@@ -597,7 +638,7 @@ mod tests {
 
     #[test]
     fn filter_keeps_matching_rows_selectable() {
-        let mut app = app_with(&[("alpha:8000", true), ("beta:9000", true)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", true), ("beta:9000", true)]);
         assert_eq!(app.visible().len(), 2);
         app.filter = "90".into();
         assert_eq!(app.visible(), vec![1]);
@@ -608,7 +649,7 @@ mod tests {
 
     #[test]
     fn rows_sort_by_host_then_listen_port() {
-        let app = app_with(&[
+        let (app, _dir) = app_with(&[
             ("alpha:10000", true),
             ("beta:9000", true),
             ("alpha:8000", true),
@@ -632,7 +673,7 @@ mod tests {
 
     #[test]
     fn status_falls_back_to_stopped() {
-        let app = app_with(&[("alpha:8000", true)]);
+        let (app, _dir) = app_with(&[("alpha:8000", true)]);
         assert!(matches!(
             app.status_of(&spec("alpha:8000")),
             Status::Stopped
@@ -641,7 +682,7 @@ mod tests {
 
     #[test]
     fn restart_all_enables_every_row() {
-        let mut app = app_with(&[("alpha:8000", false), ("beta:9000", false)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", false), ("beta:9000", false)]);
         app.restart_all();
         assert!(app.config.forward.iter().all(|entry| entry.enabled));
         assert!(app.message.is_some(), "the restart is reported");
@@ -649,14 +690,14 @@ mod tests {
 
     #[test]
     fn restart_all_with_no_rows_reports_nothing() {
-        let mut app = app_with(&[]);
+        let (mut app, _dir) = app_with(&[]);
         app.restart_all();
         assert!(app.message.is_none());
     }
 
     #[test]
     fn editor_rejects_bad_pattern_without_touching_config() {
-        let mut app = app_with(&[]);
+        let (mut app, _dir) = app_with(&[]);
         app.mode = Mode::Editor(Editor {
             input: TextInput::new("alpha:x"),
             direction: Direction::Local,
@@ -673,7 +714,7 @@ mod tests {
 
     #[test]
     fn editor_expands_a_comma_list_into_one_row_per_port() {
-        let mut app = app_with(&[]);
+        let (mut app, _dir) = app_with(&[]);
         app.mode = Mode::Editor(Editor {
             input: TextInput::new("alpha:8005,9200,16379,19530,4000,3021,8006,10001"),
             direction: Direction::Local,
@@ -697,7 +738,7 @@ mod tests {
 
     #[test]
     fn editing_one_row_refuses_a_comma_list() {
-        let mut app = app_with(&[("alpha:8000", true)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", true)]);
         let original = app.config.forward[0].spec.clone();
         app.mode = Mode::Editor(Editor {
             input: TextInput::new("alpha:8000,8001"),
@@ -710,7 +751,7 @@ mod tests {
         match &app.mode {
             Mode::Editor(editor) => {
                 let error = editor.error.as_deref().unwrap_or_default();
-                assert!(error.contains("press n"), "{error}");
+                assert!(error.contains("press a"), "{error}");
             }
             _ => panic!("editor must stay open"),
         }
@@ -718,7 +759,7 @@ mod tests {
 
     #[test]
     fn editor_refuses_a_port_conflict_and_stays_open() {
-        let mut app = app_with(&[("alpha:8000", true)]);
+        let (mut app, _dir) = app_with(&[("alpha:8000", true)]);
         app.mode = Mode::Editor(Editor {
             input: TextInput::new("beta:8000"),
             direction: Direction::Local,
@@ -734,5 +775,119 @@ mod tests {
             }
             _ => panic!("editor must stay open on a conflict"),
         }
+    }
+
+    #[test]
+    fn save_failure_keeps_in_memory_config_unchanged() {
+        let (mut app, dir) = app_with(&[("alpha:8000", true)]);
+        let bad_path = dir.path().join("is-a-dir");
+        std::fs::create_dir_all(&bad_path).unwrap();
+        app.path = bad_path;
+
+        app.mode = Mode::Editor(Editor {
+            input: TextInput::new("beta:9000"),
+            direction: Direction::Local,
+            original: None,
+            error: None,
+        });
+        app.save_editor();
+        assert_eq!(app.config.forward.len(), 1);
+        assert!(matches!(app.mode, Mode::Editor(_)));
+
+        app.delete_row(&spec("alpha:8000"));
+        assert_eq!(app.config.forward.len(), 1);
+        assert_eq!(app.message.as_ref().unwrap().level, Level::Error);
+
+        app.message = None;
+        app.toggle_selected();
+        assert!(app.config.forward[0].enabled);
+        assert_eq!(app.message.as_ref().unwrap().level, Level::Error);
+
+        app.message = None;
+        app.set_all(false);
+        assert!(app.config.forward[0].enabled);
+        assert_eq!(app.message.as_ref().unwrap().level, Level::Error);
+
+        app.message = None;
+        app.restart_selected();
+        assert_eq!(app.message.as_ref().unwrap().level, Level::Error);
+
+        app.message = None;
+        app.restart_all();
+        assert_eq!(app.message.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn editing_row_out_of_filter_clamps_selection() {
+        let (mut app, _dir) = app_with(&[("alpha:8000", true), ("beta:8000", true)]);
+        app.filter = "8000".into();
+        app.select(1);
+        let original = app.selected_row().unwrap().spec.clone();
+        app.mode = Mode::Editor(Editor {
+            input: TextInput::new("beta:9000"),
+            direction: Direction::Local,
+            original: Some(original),
+            error: None,
+        });
+        app.save_editor();
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.selected_row().unwrap().spec, spec("alpha:8000"));
+        assert!(
+            app.message
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("hidden by filter")
+        );
+    }
+
+    #[test]
+    fn multi_row_save_with_one_visible_row_is_not_marked_hidden() {
+        let (mut app, _dir) = app_with(&[]);
+        app.filter = "9000".into();
+        app.mode = Mode::Editor(Editor {
+            input: TextInput::new("beta:8000,9000"),
+            direction: Direction::Local,
+            original: None,
+            error: None,
+        });
+        app.save_editor();
+        let text = &app.message.as_ref().unwrap().text;
+        assert!(!text.contains("hidden by filter"), "{text}");
+        assert_eq!(app.selected_row().unwrap().spec, spec("beta:9000"));
+    }
+
+    #[test]
+    fn delete_row_removes_record_and_log() {
+        let (mut app, _dir) = app_with(&[("alpha:8000", true)]);
+        let row = spec("alpha:8000");
+        app.runtime
+            .write_record(&SessionRecord {
+                spec: row.clone(),
+                ssh_pid: 42,
+                started_at: 1,
+            })
+            .unwrap();
+        std::fs::write(app.runtime.log_path(&row), b"old error\n").unwrap();
+
+        app.delete_row(&row);
+        assert!(app.config.forward.is_empty());
+        assert!(!app.runtime.record_path(&row).exists());
+        assert!(!app.runtime.log_path(&row).exists());
+    }
+
+    #[test]
+    fn saving_a_row_hidden_by_filter_says_so() {
+        let (mut app, _dir) = app_with(&[("alpha:8000", true)]);
+        app.filter = "alpha".into();
+        app.mode = Mode::Editor(Editor {
+            input: TextInput::new("beta:9000"),
+            direction: Direction::Local,
+            original: None,
+            error: None,
+        });
+        app.save_editor();
+        let text = &app.message.as_ref().unwrap().text;
+        assert!(text.contains("hidden by filter"), "{text}");
     }
 }

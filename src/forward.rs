@@ -1,7 +1,6 @@
 //! One forwarding row: the identity shared by config, runtime records and the panel.
 
 use std::fmt;
-use std::hash::{Hash, Hasher};
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
@@ -10,19 +9,26 @@ use serde::{Deserialize, Serialize, Serializer};
 pub struct Host(String);
 
 impl Host {
+    /// Parses a host alias or hostname, rejecting option-like prefixes and
+    /// delimiters that would break pattern syntax or terminal output.
+    ///
+    /// # Errors
+    /// Returns [`SpecError::EmptyHost`] or [`SpecError::BadHost`].
     pub fn parse(raw: &str) -> Result<Self, SpecError> {
         if raw.is_empty() {
             return Err(SpecError::EmptyHost);
         }
-        if raw
-            .chars()
-            .any(|c| c == ':' || c == ',' || c.is_whitespace())
+        if raw.starts_with('-')
+            || raw
+                .chars()
+                .any(|c| c == ':' || c == ',' || c.is_whitespace() || c.is_control())
         {
             return Err(SpecError::BadHost(raw.to_string()));
         }
         Ok(Host(raw.to_string()))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -71,6 +77,10 @@ impl<'de> Deserialize<'de> for Host {
 pub struct Port(u16);
 
 impl Port {
+    /// Wraps a non-zero TCP port number.
+    ///
+    /// # Errors
+    /// Returns [`SpecError::ZeroPort`] when `raw` is `0`.
     pub fn new(raw: u16) -> Result<Self, SpecError> {
         if raw == 0 {
             return Err(SpecError::ZeroPort);
@@ -78,12 +88,17 @@ impl Port {
         Ok(Port(raw))
     }
 
+    /// Parses a decimal TCP port in `1..=65535`.
+    ///
+    /// # Errors
+    /// Returns [`SpecError::BadPort`] or [`SpecError::ZeroPort`].
     pub fn parse(raw: &str) -> Result<Self, SpecError> {
         raw.parse::<u16>()
             .map_err(|_| SpecError::BadPort(raw.to_string()))
             .and_then(Port::new)
     }
 
+    #[must_use]
     pub fn get(self) -> u16 {
         self.0
     }
@@ -122,6 +137,7 @@ pub enum Direction {
 }
 
 impl Direction {
+    #[must_use]
     pub fn tag(self) -> char {
         match self {
             Direction::Local => 'L',
@@ -129,6 +145,15 @@ impl Direction {
         }
     }
 
+    #[must_use]
+    pub fn mode_flag(self) -> &'static str {
+        match self {
+            Direction::Local => "-L",
+            Direction::Remote => "-R",
+        }
+    }
+
+    #[must_use]
     pub fn toggled(self) -> Self {
         match self {
             Direction::Local => Direction::Remote,
@@ -136,6 +161,7 @@ impl Direction {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Direction::Local => "local",
@@ -157,6 +183,10 @@ pub struct ForwardSpec {
 impl ForwardSpec {
     /// Parses every `<host>:<port>[,<port>...]` and `<entry>:<host>:<target>`
     /// argument into rows, rejecting duplicates inside the same call.
+    ///
+    /// # Errors
+    /// Returns a [`SpecError`] if any pattern is empty, malformed, out of range,
+    /// or duplicates an earlier row in the same call.
     pub fn parse_all(args: &[String], direction: Direction) -> Result<Vec<Self>, SpecError> {
         let mut rows: Vec<ForwardSpec> = Vec::new();
         for arg in args {
@@ -168,12 +198,12 @@ impl ForwardSpec {
                     entry: Port::parse(entry)?,
                     target: Port::parse(target)?,
                 }],
-                [host, ports] => {
+                [host, port_list] => {
                     let host = Host::parse(host)?;
-                    ports
+                    port_list
                         .split(',')
-                        .map(|port| {
-                            let port = Port::parse(port)?;
+                        .map(|raw_port| {
+                            let port = Port::parse(raw_port)?;
                             Ok(ForwardSpec {
                                 host: host.clone(),
                                 direction,
@@ -199,6 +229,7 @@ impl ForwardSpec {
     }
 
     /// The row as written in a pattern: `wk:8000` when both ports match.
+    #[must_use]
     pub fn pattern(&self) -> String {
         if self.entry == self.target {
             format!("{}:{}", self.host, self.entry)
@@ -207,8 +238,10 @@ impl ForwardSpec {
         }
     }
 
-    /// The value ssh receives after `-L`/`-R`. `-k` matches this against a
-    /// pid's argv before signalling it, so it must stay in step with `ssh_args`.
+    /// The value ssh receives after `-L`/`-R`. Session adoption matches this
+    /// verbatim against a recorded pid's argv, so it must stay in step with
+    /// `ssh_args`.
+    #[must_use]
     pub fn forward_arg(&self) -> String {
         let host_port = format!("localhost:{}", self.target);
         match self.direction {
@@ -218,25 +251,21 @@ impl ForwardSpec {
     }
 
     /// `-L`/`-R` plus its value, for messages and help text.
+    #[must_use]
     pub fn forward_flag(&self) -> String {
-        let dir = match self.direction {
-            Direction::Local => "-L",
-            Direction::Remote => "-R",
-        };
-        format!("{dir} {}", self.forward_arg())
+        format!("{} {}", self.direction.mode_flag(), self.forward_arg())
     }
 
     /// Stable, filename-safe stem for this row's runtime files.
+    #[must_use]
     pub fn record_stem(&self) -> String {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.canonical().hash(&mut hasher);
         format!(
             "{}-{}-{}-{}-{:08x}",
             self.direction.tag(),
             self.host.sanitized(),
             self.entry,
             self.target,
-            hasher.finish() as u32
+            fnv1a_32(&self.canonical())
         )
     }
 
@@ -250,6 +279,7 @@ impl ForwardSpec {
         )
     }
 
+    #[must_use]
     pub fn listen_display(&self) -> String {
         match self.direction {
             Direction::Local => format!(":{}", self.entry),
@@ -257,6 +287,7 @@ impl ForwardSpec {
         }
     }
 
+    #[must_use]
     pub fn target_display(&self) -> String {
         match self.direction {
             Direction::Local => format!("{}:{}", self.host, self.target),
@@ -288,13 +319,29 @@ pub enum SpecError {
     Duplicate(ForwardSpec),
 }
 
+/// Deterministic 32-bit FNV-1a hash so runtime filenames stay stable across
+/// Rust toolchain upgrades (unlike `DefaultHasher`).
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 impl fmt::Display for SpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SpecError::NoPattern => f.write_str("missing pattern"),
             SpecError::BadPattern(raw) => write!(f, "invalid pattern '{raw}'"),
             SpecError::EmptyHost => f.write_str("host is empty"),
-            SpecError::BadHost(raw) => write!(f, "invalid host '{raw}' (no ':' ',' or spaces)"),
+            SpecError::BadHost(raw) => {
+                write!(
+                    f,
+                    "invalid host '{raw}' (no leading '-', ':', ',', spaces or control chars)"
+                )
+            }
             SpecError::BadPort(raw) => write!(f, "invalid port '{raw}'"),
             SpecError::ZeroPort => f.write_str("port must be 1-65535"),
             SpecError::Duplicate(spec) => write!(f, "duplicate row {spec}"),
@@ -309,12 +356,12 @@ mod tests {
     use super::*;
 
     fn local(args: &[&str]) -> Vec<ForwardSpec> {
-        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         ForwardSpec::parse_all(&owned, Direction::Local).expect("parses")
     }
 
     fn err(args: &[&str]) -> SpecError {
-        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         ForwardSpec::parse_all(&owned, Direction::Local).expect_err("rejects")
     }
 
@@ -367,7 +414,27 @@ mod tests {
         assert!(matches!(err(&[":8000"]), SpecError::EmptyHost));
         assert!(matches!(err(&["a b:8000"]), SpecError::BadHost(_)));
         assert!(matches!(err(&["alpha:70000"]), SpecError::BadPort(_)));
+        assert!(matches!(
+            err(&["-oProxyCommand=id:8000"]),
+            SpecError::BadHost(_)
+        ));
+        assert!(matches!(
+            err(&["alpha\x1b[31m:8000"]),
+            SpecError::BadHost(_)
+        ));
+        assert!(matches!(err(&["alpha\n:8000"]), SpecError::BadHost(_)));
         assert!(matches!(err(&[]), SpecError::NoPattern));
+    }
+
+    #[test]
+    fn record_stem_hash_is_stable() {
+        let spec = local(&["alpha:8000"]).remove(0);
+        assert_eq!(fnv1a_32("local|alpha|8000|8000"), 0x1f23_1548);
+        assert_eq!(spec.record_stem(), "L-alpha-8000-8000-1f231548");
+        assert_ne!(
+            fnv1a_32("local|a_b|8000|8000"),
+            fnv1a_32("local|a-b|8000|8000")
+        );
     }
 
     #[test]

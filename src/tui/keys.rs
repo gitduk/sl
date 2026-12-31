@@ -29,9 +29,11 @@ pub const BINDINGS: &[Binding] = &[
     binding("s/S", "start / stop every row", None),
     binding("t", "probe the local listen port", Some("test")),
     binding("/", "filter by host or port", Some("filter")),
+    binding("c", "clear status message", None),
     binding("?", "show these keys", Some("help")),
-    binding("esc", "close this help", None),
+    binding("esc", "close help (any key)", None),
     binding("q", "quit; running forwards keep running", Some("quit")),
+    binding("ctrl-c", "quit; running forwards keep running", None),
 ];
 
 pub fn handle(app: &mut App, key: KeyEvent) {
@@ -63,8 +65,11 @@ pub fn handle_paste(app: &mut App, text: &str) {
 }
 
 fn normal(app: &mut App, key: KeyEvent) {
-    // ctrl+letter arrives as Char + CONTROL; no single-letter action wants it.
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    // ctrl/alt+letter arrives as Char + modifier; no single-letter action wants it.
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
         return;
     }
     if app.filtering {

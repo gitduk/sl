@@ -16,14 +16,21 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Spec(e) => write!(f, "{e}"),
-            Error::Config(msg) => write!(f, "{msg}"),
-            Error::Runtime(msg) => write!(f, "{msg}"),
+            Error::Config(msg) | Error::Runtime(msg) => f.write_str(msg),
             Error::Io(e) => write!(f, "{e}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Spec(e) => Some(e),
+            Error::Io(e) => Some(e),
+            Error::Config(_) | Error::Runtime(_) => None,
+        }
+    }
+}
 
 impl From<SpecError> for Error {
     fn from(e: SpecError) -> Self {

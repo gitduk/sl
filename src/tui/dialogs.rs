@@ -95,7 +95,7 @@ pub fn handle_confirm(app: &mut App, key: KeyEvent) {
                 }
             }
         }
-        KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
+        KeyCode::Char('n' | 'q') | KeyCode::Esc => app.mode = Mode::Normal,
         _ => {}
     }
 }

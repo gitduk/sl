@@ -23,14 +23,24 @@ sl 8001:wk:8000               localhost:8001 → wk:8000
 sl -r 5056:wk:8080            wk:5056 → localhost:8080 (remote direction)
 ```
 
-Forwarding outlives the panel: `q` leaves the tunnels running and the next `sl`
-adopts them, so you do not have to keep the panel open. A headless run
-(`sl wk:8000`) is the exception — it stops on Ctrl-C.
+Forwarding outlives the panel: `q` (or `Ctrl-C`) leaves the tunnels running
+and the next `sl` adopts them, so you do not have to keep the panel open. A
+headless run (`sl wk:8000`) is the exception — it uses an isolated runtime
+subdirectory, never adopts or kills panel tunnels, stops on Ctrl-C, and keeps
+retrying on disconnects once at least one forward has come up (exiting `1` only
+if every row fails during initial startup).
 
 Patterns are either `<host>:<port>[,<port>...]` (same port on both sides) or
-`<entry>:<host>:<target>`. Local forwards listen on `127.0.0.1` only; a remote
-forward listens wherever the far end's `sshd` allows — with `GatewayPorts no`
-(the default) that is the far loopback, with `GatewayPorts yes` every interface.
+`<entry>:<host>:<target>`. Hosts cannot start with `-` or contain `:`, `,`,
+whitespace, or control characters. Local forwards listen on `127.0.0.1` only; a
+remote forward listens wherever the far end's `sshd` allows — with
+`GatewayPorts no` (the default) that is the far loopback, with
+`GatewayPorts yes` every interface.
+
+Currently **Linux only** (process inspection uses `/proc`). `sl` passes
+`-o IgnoreUnknown=WarnWeakCrypto -o WarnWeakCrypto=no-pq-kex` so it works on
+both OpenSSH 10.1+ and older OpenSSH releases, and `-o ControlMaster=no
+-o ControlPath=none` so each row owns an independent `ssh` process.
 
 ## Panel
 
@@ -60,8 +70,9 @@ forward listens wherever the far end's `sshd` allows — with `GatewayPorts no`
 | `s` `S` | start / stop every row |
 | `t` | probe the local listen port |
 | `/` | filter by host or port |
+| `c` | clear the status message |
 | `?` | keys |
-| `q` | quit; running forwards keep running |
+| `q` / `ctrl-c` | quit; running forwards keep running |
 
 Inside the editor: `←→` move the cursor, `ctrl-w` deletes a word, `ctrl-a` /
 `ctrl-e` jump to the ends, `delete` removes forward, `tab` switches direction,
@@ -92,12 +103,17 @@ enabled = true
 ```
 
 Rows that would fight over one listen port are refused when the file is read.
+`retry_secs` is clamped to `1..=86400` and `up_grace_ms` to `1..=60000` by the
+engine.
 
 ## Runtime state
 
-`${XDG_RUNTIME_DIR:-/tmp}/sl/` (mode 0700): one `*.json` record and one `*.log`
-of ssh stderr per row. The record is what lets a tunnel outlive its panel: each
-`ssh` runs in its own session, so closing the terminal does not hang it up, and
-the next panel adopts a record whose pid still carries that forward instead of
-starting a second connection. Stop an adopted forward from the panel (`space`
-or `d`) or by killing its pid.
+`$XDG_RUNTIME_DIR/sl/` (or `/tmp/sl-<uid>/` when `XDG_RUNTIME_DIR` is unset;
+mode 0700, verified real directory owned by the current user): one `*.json` record and one `*.log` of ssh stderr
+per row. The record is what lets a tunnel outlive its panel: each `ssh` runs in
+its own session, so closing the terminal does not hang it up, and the next
+panel adopts a record whose pid is still an `ssh` process carrying that exact
+forward flag, argument, and host instead of starting a second connection. Stop
+an adopted forward from the panel (`space` or `d`) or by killing its pid.
+Deleting a row removes both its record and its log. Headless runs place their
+temporary state under `headless-<pid>/` and remove it on exit.
